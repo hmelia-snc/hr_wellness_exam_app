@@ -136,7 +136,7 @@ describe("GET /wellness-exam/:token/download", () => {
 });
 
 describe("POST /wellness-exam/:token/upload", () => {
-  it("uploads the file, marks the record received, and redirects back to the page", async () => {
+  it("uploads the file, puts the record in needs_review, and redirects back to the page", async () => {
     const prisma = createFakePrisma();
     const { rawToken, record } = await seedRecord(prisma);
     const blobStorage = createFakeBlobStorage();
@@ -154,7 +154,7 @@ describe("POST /wellness-exam/:token/upload", () => {
     expect(blobStorage.uploads[0].contentType).toBe("application/pdf");
 
     const updated = prisma._state.physicalRecords.find((r: any) => r.id === record.id);
-    expect(updated.status).toBe("received");
+    expect(updated.status).toBe("needs_review");
     expect(updated.receivedAt).toBeInstanceOf(Date);
     expect(updated.uploadedFileUrl).toBe(`https://fake-blob.test/${blobStorage.uploads[0].blobPath}`);
     expect(updated.uploadedBlobPath).toBe(blobStorage.uploads[0].blobPath);
@@ -190,7 +190,7 @@ describe("POST /wellness-exam/:token/upload", () => {
     expect(blobStorage.uploads).toHaveLength(0);
   });
 
-  it("kicks off verification without blocking the upload response, then transitions status once it resolves", async () => {
+  it("kicks off verification without blocking the upload response, and keeps the record in needs_review even when OCR passes", async () => {
     const prisma = createFakePrisma();
     const { rawToken, record } = await seedRecord(prisma);
     const blobStorage = createFakeBlobStorage();
@@ -212,7 +212,8 @@ describe("POST /wellness-exam/:token/upload", () => {
     // the route down to the verifier call.
     expect(formVerifier.calls[0].cycleYear).toBe(2026);
     const updated = prisma._state.physicalRecords.find((r: any) => r.id === record.id);
-    expect(updated.status).toBe("completed");
+    expect(updated.status).toBe("needs_review");
+    expect(updated.completedAt).toBeFalsy();
     expect(updated.verificationResult).toBe("looks complete");
   });
 
@@ -328,7 +329,7 @@ describe("POST /wellness-exam/:token/upload with a linked spouse roster record",
 
     const spouseRecord = prisma._state.physicalRecords.find((r: any) => r.employeeId === spouse.id);
     expect(spouseRecord).toBeTruthy();
-    expect(spouseRecord.status).toBe("received");
+    expect(spouseRecord.status).toBe("needs_review");
     expect(spouseRecord.receivedAt).toBeInstanceOf(Date);
     expect(spouseRecord.uploadedContentType).toBe("application/pdf");
   });
@@ -352,7 +353,7 @@ describe("POST /wellness-exam/:token/upload with a linked spouse roster record",
     expect(emailSender.confirmationsSent[0]).toMatchObject({ toEmail: "physical-test@example.com", submitterRole: "spouse" });
   });
 
-  it("runs OCR verification on the spouse's own upload too, unlike the old embedded-field model", async () => {
+  it("runs OCR on the spouse's own upload too, leaving it in needs_review", async () => {
     const prisma = createFakePrisma();
     const { rawToken, employee } = await seedRecord(prisma);
     const spouse = await seedLinkedSpouse(prisma, employee.id);
@@ -369,7 +370,7 @@ describe("POST /wellness-exam/:token/upload with a linked spouse roster record",
 
     expect(formVerifier.calls).toHaveLength(1);
     const spouseRecord = prisma._state.physicalRecords.find((r: any) => r.employeeId === spouse.id);
-    expect(spouseRecord.status).toBe("completed");
+    expect(spouseRecord.status).toBe("needs_review");
     expect(spouseRecord.verificationResult).toBe("fake verifier: passed");
   });
 
@@ -391,10 +392,10 @@ describe("POST /wellness-exam/:token/upload with a linked spouse roster record",
     expect(res.status).toBe(303);
     expect(blobStorage.uploads).toHaveLength(2);
     const employeeRecord = prisma._state.physicalRecords.find((r: any) => r.id === record.id);
-    expect(employeeRecord.status).toBe("received");
+    expect(employeeRecord.status).toBe("needs_review");
     expect(employeeRecord.receivedAt).toBeInstanceOf(Date);
     const spouseRecord = prisma._state.physicalRecords.find((r: any) => r.employeeId === spouse.id);
-    expect(spouseRecord.status).toBe("received");
+    expect(spouseRecord.status).toBe("needs_review");
     expect(spouseRecord.receivedAt).toBeInstanceOf(Date);
   });
 
@@ -424,7 +425,7 @@ describe("POST /wellness-exam/:token/upload with a linked spouse roster record",
 
     expect(res.status).toBe(303);
     const updated = prisma._state.physicalRecords.find((r: any) => r.id === "spouse-rec-rejected");
-    expect(updated.status).toBe("received");
+    expect(updated.status).toBe("needs_review");
     expect(updated.rejectionReason).toBeNull();
   });
 
@@ -506,6 +507,96 @@ describe("POST /wellness-exam/:token/upload with a linked spouse roster record",
     expect(emailSender.confirmationsSent.every((e) => e.isComplete)).toBe(true);
     expect(emailSender.confirmationsSent).toHaveLength(2);
     expect(emailSender.confirmationsSent.map((e) => e.submitterRole).sort()).toEqual(["employee", "spouse"]);
+  });
+
+  describe("when only one of the two forms has been approved", () => {
+    async function seedSpouseRecord(prisma: ReturnType<typeof createFakePrisma>, spouseId: string, status: string) {
+      const { tokenHash } = generateToken();
+      const record = { id: "rec-spouse", employeeId: spouseId, cycleYear: 2026, tokenHash, tokenExpiresAt: daysFromNow(10), status, receivedAt: new Date() };
+      prisma._state.physicalRecords.push(record);
+      return record;
+    }
+
+    it("keeps the employee's link usable for the spouse's form after the employee's own is approved", async () => {
+      const prisma = createFakePrisma();
+      const { rawToken, employee } = await seedRecord(prisma, { status: "completed", receivedAt: new Date() });
+      await seedLinkedSpouse(prisma, employee.id);
+      const app = createApp(prisma as any, createFakeBlobStorage(), createFakeEmailSender());
+
+      const res = await request(app).get(`/wellness-exam/${rawToken}`);
+      expect(res.status).toBe(200);
+      expect(res.text).not.toMatch(/already been completed/i);
+      expect(res.text).toMatch(/Your form has been approved/);
+      expect(res.text).toContain('name="spouseForm"');
+      expect(res.text).not.toContain('name="form"');
+    });
+
+    it("accepts the spouse's upload through that link and leaves the approved employee record alone", async () => {
+      const prisma = createFakePrisma();
+      const { rawToken, record, employee } = await seedRecord(prisma, { status: "completed", receivedAt: new Date() });
+      const spouse = await seedLinkedSpouse(prisma, employee.id);
+      const app = createApp(prisma as any, createFakeBlobStorage(), createFakeEmailSender());
+
+      const res = await request(app)
+        .post(`/wellness-exam/${rawToken}/upload`)
+        .attach("spouseForm", Buffer.from("%PDF-1.4 spouse"), { filename: "spouse.pdf", contentType: "application/pdf" });
+
+      expect(res.status).toBe(303);
+      expect(prisma._state.physicalRecords.find((r: any) => r.id === record.id).status).toBe("completed");
+      expect(prisma._state.physicalRecords.find((r: any) => r.employeeId === spouse.id).status).toBe("needs_review");
+    });
+
+    it("refuses a replacement of the employee's already-approved form", async () => {
+      const prisma = createFakePrisma();
+      const { rawToken, employee } = await seedRecord(prisma, { status: "completed", receivedAt: new Date() });
+      await seedLinkedSpouse(prisma, employee.id);
+      const blobStorage = createFakeBlobStorage();
+      const app = createApp(prisma as any, blobStorage, createFakeEmailSender());
+
+      const res = await request(app)
+        .post(`/wellness-exam/${rawToken}/upload`)
+        .attach("form", Buffer.from("%PDF-1.4 again"), { filename: "again.pdf", contentType: "application/pdf" });
+
+      expect(res.status).toBe(400);
+      expect(blobStorage.uploads).toHaveLength(0);
+    });
+
+    it("keeps the employee's link usable for their own form when only the spouse's is approved", async () => {
+      const prisma = createFakePrisma();
+      const { rawToken, employee } = await seedRecord(prisma);
+      const spouse = await seedLinkedSpouse(prisma, employee.id);
+      await seedSpouseRecord(prisma, spouse.id, "completed");
+      const app = createApp(prisma as any, createFakeBlobStorage(), createFakeEmailSender());
+
+      const res = await request(app).get(`/wellness-exam/${rawToken}`);
+      expect(res.status).toBe(200);
+      expect(res.text).toContain('name="form"');
+      expect(res.text).not.toContain('name="spouseForm"');
+      expect(res.text).toMatch(/Spouse form: approved/);
+    });
+
+    it("shows the 'already completed' page only once both forms are approved", async () => {
+      const prisma = createFakePrisma();
+      const { rawToken, employee } = await seedRecord(prisma, { status: "completed", receivedAt: new Date() });
+      const spouse = await seedLinkedSpouse(prisma, employee.id);
+      await seedSpouseRecord(prisma, spouse.id, "completed");
+      const app = createApp(prisma as any, createFakeBlobStorage(), createFakeEmailSender());
+
+      const res = await request(app).get(`/wellness-exam/${rawToken}`);
+      expect(res.text).toMatch(/already been completed/i);
+    });
+
+    it("treats a spouse form that is only awaiting review as still outstanding", async () => {
+      const prisma = createFakePrisma();
+      const { rawToken, employee } = await seedRecord(prisma, { status: "completed", receivedAt: new Date() });
+      const spouse = await seedLinkedSpouse(prisma, employee.id);
+      await seedSpouseRecord(prisma, spouse.id, "needs_review");
+      const app = createApp(prisma as any, createFakeBlobStorage(), createFakeEmailSender());
+
+      const res = await request(app).get(`/wellness-exam/${rawToken}`);
+      expect(res.text).not.toMatch(/already been completed/i);
+      expect(res.text).toMatch(/Spouse form: received/);
+    });
   });
 });
 

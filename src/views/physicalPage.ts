@@ -1,7 +1,7 @@
 import { escapeHtml } from "../lib/html.js";
 import { renderLayout } from "./layout.js";
 
-export type PhysicalPageStatus = "sent" | "received" | "needs_review";
+export type PhysicalPageStatus = "sent" | "received" | "needs_review" | "completed";
 export type BlockedPageKind = "not_found" | "expired" | "completed";
 
 export interface UploadedFileInfo {
@@ -28,6 +28,8 @@ function statusNotice(status: PhysicalPageStatus): string {
       return `<p class="notice-success">We've received your uploaded form — thank you! If you need to replace it, upload a new one below.<br>Hemos recibido su formulario — ¡gracias! Si necesita reemplazarlo, suba uno nuevo a continuación.</p>`;
     case "needs_review":
       return `<p class="notice-success">Your form is being reviewed by HR. If you need to replace it, upload a new one below.<br>Su formulario está siendo revisado por Recursos Humanos. Si necesita reemplazarlo, suba uno nuevo a continuación.</p>`;
+    case "completed":
+      return `<p class="notice-success">Your form has been approved — thank you!<br>Su formulario ha sido aprobado — ¡gracias!</p>`;
   }
 }
 
@@ -46,9 +48,13 @@ function renderPreviewColumn(safeToken: string, contentType: string): string {
 export interface SpouseFormInfo {
   hasLinkedSpouse: boolean;
   spouseReceived: boolean;
+  spouseCompleted?: boolean;
 }
 
-function spouseStatusLine(spouseReceived: boolean): string {
+function spouseStatusLine(spouseReceived: boolean, spouseCompleted: boolean): string {
+  if (spouseCompleted) {
+    return `<p class="notice-success">Spouse form: approved — thank you!<br>Formulario del cónyuge: aprobado — ¡gracias!</p>`;
+  }
   return spouseReceived
     ? `<p class="notice-success">Spouse form: received — thank you!<br>Formulario del cónyuge: recibido — ¡gracias!</p>`
     : `<p class="notice">Spouse form: not yet received.<br>Formulario del cónyuge: aún no recibido.</p>`;
@@ -63,16 +69,28 @@ export function renderPhysicalPage(
   const safeToken = encodeURIComponent(token);
   const hasLinkedSpouse = spouseForm?.hasLinkedSpouse ?? false;
 
-  const employeeFileField = hasLinkedSpouse
-    ? `<label for="form">Your completed form / Su formulario completado</label>
+  const employeeCompleted = status === "completed";
+  const spouseCompleted = spouseForm?.spouseCompleted ?? false;
+
+  // An approved form has nothing left to upload, so its field is replaced
+  // by the status notice above. When the employee's is approved and the
+  // spouse's isn't, the spouse's field becomes the one required input.
+  const employeeFileField = employeeCompleted
+    ? ""
+    : hasLinkedSpouse
+      ? `<label for="form">Your completed form / Su formulario completado</label>
     <input type="file" id="form" name="form" accept=".pdf,.jpg,.jpeg,.png" />`
-    : `<label for="form">Completed form / Formulario completado</label>
+      : `<label for="form">Completed form / Formulario completado</label>
     <input type="file" id="form" name="form" accept=".pdf,.jpg,.jpeg,.png" required />`;
 
   const spouseFileField = hasLinkedSpouse
-    ? `<label for="spouseForm">Spouse's completed form / Formulario completado del cónyuge</label>
-    <input type="file" id="spouseForm" name="spouseForm" accept=".pdf,.jpg,.jpeg,.png" />
-    ${spouseStatusLine(spouseForm!.spouseReceived)}`
+    ? `${
+        spouseCompleted
+          ? ""
+          : `<label for="spouseForm">Spouse's completed form / Formulario completado del cónyuge</label>
+    <input type="file" id="spouseForm" name="spouseForm" accept=".pdf,.jpg,.jpeg,.png"${employeeCompleted ? " required" : ""} />`
+      }
+    ${spouseStatusLine(spouseForm!.spouseReceived, spouseCompleted)}`
     : "";
 
   const mainColumn = `

@@ -25,23 +25,23 @@ async function seedRecord(prisma: ReturnType<typeof createFakePrisma>, overrides
 }
 
 describe("verifyPhysicalRecord", () => {
-  it("transitions to completed and stamps completedAt when verification passes", async () => {
+  it("records a passing result as a note without approving the record", async () => {
     const prisma = createFakePrisma();
-    const record = await seedRecord(prisma);
+    const record = await seedRecord(prisma, { status: "needs_review" });
     const verifier = createFakeFormVerifier({ result: { passed: true, summary: "looks good" } });
 
     await verifyPhysicalRecord(prisma as any, verifier, record.id, record.uploadedBlobPath, Buffer.from("pdf"), "application/pdf");
 
     const updated = prisma._state.physicalRecords.find((r: any) => r.id === record.id);
-    expect(updated.status).toBe("completed");
+    expect(updated.status).toBe("needs_review");
     expect(updated.verificationResult).toBe("looks good");
-    expect(updated.completedAt).toBeInstanceOf(Date);
+    expect(updated.completedAt).toBeUndefined();
     expect(verifier.calls).toHaveLength(1);
   });
 
-  it("transitions to needs_review and clears completedAt when verification fails", async () => {
+  it("records a failing result as a note and leaves the record in needs_review", async () => {
     const prisma = createFakePrisma();
-    const record = await seedRecord(prisma, { completedAt: new Date() });
+    const record = await seedRecord(prisma, { status: "needs_review" });
     const verifier = createFakeFormVerifier({ result: { passed: false, summary: "no signature detected" } });
 
     await verifyPhysicalRecord(prisma as any, verifier, record.id, record.uploadedBlobPath, Buffer.from("pdf"), "application/pdf");
@@ -49,7 +49,18 @@ describe("verifyPhysicalRecord", () => {
     const updated = prisma._state.physicalRecords.find((r: any) => r.id === record.id);
     expect(updated.status).toBe("needs_review");
     expect(updated.verificationResult).toBe("no signature detected");
-    expect(updated.completedAt).toBeNull();
+  });
+
+  it("does not overwrite the note or status of a record HR already approved", async () => {
+    const prisma = createFakePrisma();
+    const record = await seedRecord(prisma, { status: "completed", verificationResult: "Manually approved by hr@example.com." });
+    const verifier = createFakeFormVerifier({ result: { passed: true, summary: "late OCR result" } });
+
+    await verifyPhysicalRecord(prisma as any, verifier, record.id, record.uploadedBlobPath, Buffer.from("pdf"), "application/pdf");
+
+    const updated = prisma._state.physicalRecords.find((r: any) => r.id === record.id);
+    expect(updated.status).toBe("completed");
+    expect(updated.verificationResult).toBe("Manually approved by hr@example.com.");
   });
 
   it("skips the update when a newer upload has superseded this one", async () => {
@@ -64,18 +75,18 @@ describe("verifyPhysicalRecord", () => {
     // `record.uploadedBlobPath` reads as — hence capturing staleBlobPath above.
     const current = prisma._state.physicalRecords.find((r: any) => r.id === record.id);
     current.uploadedBlobPath = "uploads/2026/rec-1/newer.pdf";
-    current.status = "received";
+    current.status = "needs_review";
 
     await verifyPhysicalRecord(prisma as any, verifier, record.id, staleBlobPath, Buffer.from("pdf"), "application/pdf");
 
     const updated = prisma._state.physicalRecords.find((r: any) => r.id === record.id);
-    expect(updated.status).toBe("received");
+    expect(updated.status).toBe("needs_review");
     expect(updated.verificationResult).toBeUndefined();
   });
 
   it("logs and swallows an error instead of throwing when the verifier rejects", async () => {
     const prisma = createFakePrisma();
-    const record = await seedRecord(prisma);
+    const record = await seedRecord(prisma, { status: "needs_review" });
     const verifier = { verify: async () => { throw new Error("OCR service unavailable"); } };
 
     await expect(
@@ -83,6 +94,6 @@ describe("verifyPhysicalRecord", () => {
     ).resolves.toBeUndefined();
 
     const updated = prisma._state.physicalRecords.find((r: any) => r.id === record.id);
-    expect(updated.status).toBe("received");
+    expect(updated.status).toBe("needs_review");
   });
 });

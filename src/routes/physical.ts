@@ -56,6 +56,15 @@ export function createPhysicalRouter(
     },
   });
 
+  async function linkedSpouseStillOutstanding(employeeId: string, cycleYear: number): Promise<boolean> {
+    const linkedSpouse = await prisma.employee.findFirst({ where: { recordType: "spouse", linkedEmployeeId: employeeId } });
+    if (!linkedSpouse) return false;
+    const spouseRecord = await prisma.physicalRecord.findUnique({
+      where: { employeeId_cycleYear: { employeeId: linkedSpouse.id, cycleYear } },
+    });
+    return spouseRecord?.status !== "completed";
+  }
+
   // Runs once per request for any route with a :token param, before the
   // route-specific handler (and before multer buffers an upload body), so an
   // invalid/expired/completed token is rejected without doing further work.
@@ -71,8 +80,14 @@ export function createPhysicalRouter(
         return;
       }
       if (result.kind === "completed") {
-        res.status(200).send(renderBlockedPage("completed"));
-        return;
+        // An approved employee form only ends the link's usefulness if
+        // nothing else is outstanding — with a linked spouse whose own form
+        // isn't approved yet, the same link must keep working for them.
+        const spouseOutstanding = await linkedSpouseStillOutstanding(result.employee.id, result.record.cycleYear);
+        if (!spouseOutstanding) {
+          res.status(200).send(renderBlockedPage("completed"));
+          return;
+        }
       }
       req.physicalRecord = result.record;
       req.employee = result.employee;
@@ -95,17 +110,20 @@ export function createPhysicalRouter(
         where: { recordType: "spouse", linkedEmployeeId: employee.id },
       });
       let spouseReceived = false;
+      let spouseCompleted = false;
       if (linkedSpouse) {
         const spouseRecord = await prisma.physicalRecord.findUnique({
           where: { employeeId_cycleYear: { employeeId: linkedSpouse.id, cycleYear: record.cycleYear } },
         });
         spouseReceived = Boolean(spouseRecord?.receivedAt);
+        spouseCompleted = spouseRecord?.status === "completed";
       }
 
       res.send(
         renderPhysicalPage(req.params.token, status, uploadedFile, {
           hasLinkedSpouse: Boolean(linkedSpouse),
           spouseReceived,
+          spouseCompleted,
         })
       );
     } catch (err) {
@@ -173,11 +191,25 @@ export function createPhysicalRouter(
 
         let spousePhysicalRecordId: string | null = null;
         let spouseAlreadyReceivedAt: Date | null = null;
+        let spouseApproved = false;
         if (linkedSpouse) {
           const ensured = await ensureSpousePhysicalRecordForCycle(prisma, linkedSpouse.id, record.cycleYear);
           spousePhysicalRecordId = ensured.physicalRecordId;
           const existingSpouseRecord = await prisma.physicalRecord.findUnique({ where: { id: ensured.physicalRecordId } });
           spouseAlreadyReceivedAt = existingSpouseRecord?.receivedAt ?? null;
+          spouseApproved = existingSpouseRecord?.status === "completed";
+        }
+
+        // An approved form can't be replaced through the link (the page
+        // hides its upload field too) — HR would need to reject or resend
+        // first.
+        if (formFile && record.status === "completed") {
+          res.status(400).send("Your form has already been approved.");
+          return;
+        }
+        if (spouseFile && spouseApproved) {
+          res.status(400).send("Your spouse's form has already been approved.");
+          return;
         }
 
         // Computed once up front so both confirmation emails below agree on
@@ -200,7 +232,7 @@ export function createPhysicalRouter(
               uploadedFileUrl,
               uploadedBlobPath: blobPath,
               uploadedContentType: formFile.mimetype,
-              status: "received",
+              status: "needs_review",
               receivedAt: new Date(),
               // A resubmission after a rejection clears the old reason —
               // it's no longer accurate once a new file is in for review.
@@ -261,7 +293,7 @@ export function createPhysicalRouter(
               uploadedFileUrl: spouseFileUrl,
               uploadedBlobPath: blobPath,
               uploadedContentType: spouseFile.mimetype,
-              status: "received",
+              status: "needs_review",
               receivedAt: new Date(),
               rejectionReason: null,
             },

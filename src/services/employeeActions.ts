@@ -259,9 +259,9 @@ async function resetRecordWithFreshToken(prisma: PrismaClient, physicalRecordId:
 }
 
 /**
- * Manually marks a record `completed` — the same transition the OCR pass
- * applies automatically, just triggered by HR instead. Shared by the
- * single-record and bulk "Approve" actions. Works the same for an employee's
+ * Marks a record `completed`. This is the only path to `completed` — uploads
+ * always land in `needs_review` and OCR never approves on its own. Shared by
+ * the single-record and bulk "Approve" actions. Works the same for an employee's
  * own record or a spouse's own record — each is just a PhysicalRecord.
  */
 export async function approveRecord(prisma: PrismaClient, physicalRecordId: string, reviewedBy: string): Promise<void> {
