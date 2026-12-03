@@ -8,6 +8,7 @@ import { upsertEmployeeAndSendLink, upsertSpouseRecord, deleteEmployee } from ".
 import { importCycle } from "../services/importCycle.js";
 import { renderEmployeesPage, type EmployeeRow } from "../views/employeesPage.js";
 import { toIdArray } from "../lib/requestArrays.js";
+import { defaultCycleYear } from "../lib/formFiles.js";
 
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 5 * 1024 * 1024 } });
 
@@ -61,7 +62,7 @@ export function createEmployeesRouter(prisma: PrismaClient, emailSender: EmailSe
       res.send(
         renderEmployeesPage({
           hrUser: req.session.hrUser!,
-          defaultCycleYear: new Date().getFullYear(),
+          defaultCycleYear: defaultCycleYear(),
           employees: toEmployeeRows(employees),
           employeeOptions: await activeEmployeeOptions(prisma),
           addResult,

@@ -124,6 +124,25 @@ describe("GET /wellness-exam/:token/download", () => {
     expect(Number(res.headers["content-length"])).toBe(expected.length);
   });
 
+  it("serves each cycle's own form: a 2027 record gets the 2027 PDFs, a 2026 record keeps the original", async () => {
+    const prisma = createFakePrisma();
+    const { rawToken: token2027 } = await seedRecord(prisma, { id: "rec-2027", cycleYear: 2027 });
+    const { rawToken: token2026 } = await seedRecord(prisma, { id: "rec-2026", cycleYear: 2026 });
+    const app = createApp(prisma as any, createFakeBlobStorage(), createFakeEmailSender());
+    const form = (name: string) => readFileSync(path.resolve(process.cwd(), `assets/forms/${name}`));
+
+    for (const lang of ["en", "es"] as const) {
+      const r2027 = await request(app).get(`/wellness-exam/${token2027}/download?lang=${lang}`);
+      expect(r2027.status).toBe(200);
+      expect(Number(r2027.headers["content-length"])).toBe(form(`wellness-exam-${lang}-2027.pdf`).length);
+      expect(r2027.headers["content-disposition"]).toMatch(/2027/);
+
+      const r2026 = await request(app).get(`/wellness-exam/${token2026}/download?lang=${lang}`);
+      expect(Number(r2026.headers["content-length"])).toBe(form(`wellness-exam-${lang}.pdf`).length);
+      expect(r2026.headers["content-disposition"]).not.toMatch(/2027/);
+    }
+  });
+
   it("blocks a download for a completed record", async () => {
     const prisma = createFakePrisma();
     const { rawToken } = await seedRecord(prisma, { status: "completed" });

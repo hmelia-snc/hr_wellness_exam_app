@@ -1,4 +1,3 @@
-import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { Router, type Request, type Response, type NextFunction } from "express";
 import multer from "multer";
@@ -12,22 +11,12 @@ import { verifyPhysicalRecord } from "../services/verifyRecord.js";
 import { recordFileAccess } from "../services/fileAccessLog.js";
 import { ensureSpousePhysicalRecordForCycle } from "../services/employeeActions.js";
 import { getEnv } from "../config/env.js";
+import { resolveFormFile } from "../lib/formFiles.js";
 
 interface RequestWithRecord extends Request {
   physicalRecord?: PhysicalRecord;
   employee?: Employee;
 }
-
-const FORM_FILES = {
-  en: {
-    filePath: path.resolve(process.cwd(), "assets/forms/wellness-exam-en.pdf"),
-    filename: "Wellness-Exam-Verification-Form-English.pdf",
-  },
-  es: {
-    filePath: path.resolve(process.cwd(), "assets/forms/wellness-exam-es.pdf"),
-    filename: "Wellness-Exam-Verification-Form-Spanish.pdf",
-  },
-} as const;
 
 const ALLOWED_MIME_TYPES: Record<string, string> = {
   "application/pdf": ".pdf",
@@ -133,7 +122,7 @@ export function createPhysicalRouter(
 
   router.get("/:token/download", (req: RequestWithRecord, res: Response) => {
     const lang = req.query.lang === "es" ? "es" : "en";
-    const file = FORM_FILES[lang];
+    const file = resolveFormFile(lang, req.physicalRecord!.cycleYear);
     res.download(file.filePath, file.filename);
   });
 

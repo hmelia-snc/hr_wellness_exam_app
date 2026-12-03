@@ -37,6 +37,16 @@ describe("GET /dashboard/employees", () => {
     expect(res.text).toContain("Existing Person");
   });
 
+  it("pre-fills the cycle year with the newest cycle that has its own form", async () => {
+    const prisma = createFakePrisma();
+    const app = createApp(prisma as any, createFakeBlobStorage(), createFakeEmailSender());
+    const agent = await signedInAgent(app);
+
+    const res = await agent.get("/dashboard/employees");
+    expect(res.text).toMatch(/id="importCycleYear"[^>]*value="2027"/);
+    expect(res.text).toMatch(/id="cycleYear"[^>]*value="2027"/);
+  });
+
   // Regression coverage: this handler had no try/catch around its database
   // call, so a real failure (e.g. a transient Azure SQL connection reset)
   // would become an unhandled promise rejection and crash the whole process

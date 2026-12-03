@@ -9,6 +9,7 @@ import { resendLink, getShareableLink, rejectRecord, approveRecord } from "../se
 import { recordFileAccess } from "../services/fileAccessLog.js";
 import { buildCsv } from "../lib/csv.js";
 import { toIdArray } from "../lib/requestArrays.js";
+import { defaultCycleYear } from "../lib/formFiles.js";
 
 function backToDashboardHref(req: Request, extra: Record<string, string> = {}): string {
   const year = typeof req.query.year === "string" ? req.query.year : undefined;
@@ -125,7 +126,7 @@ export function createDashboardRouter(prisma: PrismaClient, emailSender: EmailSe
       ]);
       // Always offer the current calendar year even before any cycle has been
       // started for it, so HR can find it in the selector to kick one off.
-      const availableYears = [...new Set([...distinctYears.map((r) => r.cycleYear), new Date().getFullYear(), cycleYear])].sort(
+      const availableYears = [...new Set([...distinctYears.map((r) => r.cycleYear), defaultCycleYear(), cycleYear])].sort(
         (a, b) => b - a
       );
 
