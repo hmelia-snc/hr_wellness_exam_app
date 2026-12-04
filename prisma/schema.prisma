@@ -16,22 +16,26 @@ model Employee {
   // Nullable so a spouse row (see recordType below) can be added without an
   // email of its own — the spouse never gets independent link/email
   // delivery, so there's nothing to send one to. Unlike Postgres, SQL
-  // Server's default unique constraint only allows ONE NULL, so this column
-  // is backed by a *filtered* unique index instead (see the
-  // unique_linked_employee_id migration) — that's what actually lets
-  // multiple email-less spouse rows coexist alongside real, unique employee
-  // emails, not this @unique attribute on its own. That filter also excludes
-  // recordType="spouse" rows entirely (see the
-  // spouse_email_not_unique migration): a spouse commonly shares its linked
-  // employee's email (a household inbox), which is fine since a spouse never
-  // gets independent link/email delivery — only two "employee" rows sharing
-  // an email is actually a problem. Because of that filter, a plain
-  // `prisma.employee.upsert({ where: { email } })`/`findUnique` is unsafe —
-  // it could match a same-email spouse row instead of the real employee —
-  // so employeeActions.ts looks employees up by `findFirst({ where: { email,
-  // recordType: "employee" } })` instead.
-  email               String?  @unique
+  // Server's default unique constraint only allows ONE NULL, so uniqueness is
+  // enforced by a hand-written *filtered* unique index on (email, cycleYear)
+  // — see the employee_cycle_year migration — not by Prisma. It excludes
+  // NULL emails and recordType="spouse" rows: a spouse commonly shares its
+  // linked employee's email (a household inbox), which is fine since a
+  // spouse never gets independent link/email delivery — only two "employee"
+  // rows sharing an email *in the same cycle* is a problem. Because of that
+  // filter (and because the same person has one row per cycle), a plain
+  // `findUnique`/`upsert` on email is unsafe — employeeActions.ts looks
+  // employees up with `findFirst({ where: { email, cycleYear, recordType:
+  // "employee" } })` instead.
+  email               String?
   employeeIdExternal  String?
+  // Each cycle has its own census: the same person is a separate Employee row
+  // in each cycle year they take part in (and so are their spouse's, and the
+  // PhysicalRecord hanging off each). That's what lets HR deactivate or delete
+  // someone in one cycle without touching any other cycle. `active` is
+  // therefore per-cycle too. A row's PhysicalRecord(s) always carry the same
+  // cycleYear as the row itself.
+  cycleYear           Int
   active              Boolean  @default(true)
   createdAt           DateTime @default(now())
 
@@ -51,6 +55,8 @@ model Employee {
 
   physicalRecords PhysicalRecord[]
 
+  // Documentation of the real, filtered index (see the comment on `email`).
+  @@unique([email, cycleYear])
   @@map("employees")
 }
 

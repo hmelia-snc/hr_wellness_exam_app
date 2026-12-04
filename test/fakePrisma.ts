@@ -67,6 +67,7 @@ export function createFakePrisma() {
             if (where.id !== undefined && e.id !== where.id) return false;
             if (where.email !== undefined && e.email !== where.email) return false;
             if (where.employeeIdExternal !== undefined && e.employeeIdExternal !== where.employeeIdExternal) return false;
+            if (where.cycleYear !== undefined && e.cycleYear !== where.cycleYear) return false;
             return true;
           }) ?? null
         );
@@ -77,12 +78,22 @@ export function createFakePrisma() {
         Object.assign(employee, data);
         return employee;
       },
-      async findMany({ where = {}, include, select, orderBy }: any = {}) {
+      async findMany({ where = {}, include, select, orderBy, distinct }: any = {}) {
         let results = employees.filter((e) => {
           if (where.recordType !== undefined && e.recordType !== where.recordType) return false;
           if (where.active !== undefined && e.active !== where.active) return false;
+          if (where.cycleYear !== undefined && e.cycleYear !== where.cycleYear) return false;
           return true;
         });
+        if (Array.isArray(distinct)) {
+          const seen = new Set<unknown>();
+          results = results.filter((e) => {
+            const key = distinct.map((field: string) => e[field]).join("|");
+            if (seen.has(key)) return false;
+            seen.add(key);
+            return true;
+          });
+        }
         if (orderBy?.fullName === "asc") {
           results = [...results].sort((a, b) => a.fullName.localeCompare(b.fullName));
         } else if (orderBy?.fullName === "desc") {

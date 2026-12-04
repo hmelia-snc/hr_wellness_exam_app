@@ -30,7 +30,7 @@ export interface ImportCycleResult {
  *      already in progress).
  *   2. Every "spouse" row is then resolved against employee_id_external —
  *      against an employee just upserted in pass 1, or one already in the
- *      DB from an earlier import — via upsertSpouseRecord. A row whose
+ *      DB from an earlier import of this same cycle — via upsertSpouseRecord. A row whose
  *      employee_id_external doesn't match any known employee is recorded
  *      in spouseLinkErrors rather than thrown, same "one bad row doesn't
  *      sink the batch" approach as the CSV parser itself. employeeIdExternal
@@ -79,7 +79,7 @@ export async function importCycle(
   // find and fix the offending row.
   for (const row of spouseRows) {
     const linkedEmployee = await prisma.employee.findFirst({
-      where: { employeeIdExternal: row.employeeIdExternal, recordType: "employee" },
+      where: { employeeIdExternal: row.employeeIdExternal, recordType: "employee", cycleYear: options.cycleYear },
     });
     if (!linkedEmployee) {
       spouseLinkErrors.push({
@@ -96,7 +96,6 @@ export async function importCycle(
       // linked employee's own external ID (just used above to find them),
       // not anything of the spouse's own.
       linkedEmployeeId: linkedEmployee.id,
-      cycleYear: options.cycleYear,
     });
     spousesLinked += 1;
   }

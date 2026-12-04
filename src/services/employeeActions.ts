@@ -19,8 +19,9 @@ export interface UpsertEmployeeResult {
 }
 
 /**
- * Upserts one employee by email and, unless a record already exists for the
- * given cycleYear, creates a fresh token + record and emails the link.
+ * Upserts one employee by (email, cycleYear) — each cycle has its own census,
+ * so the same person is a separate row in each cycle — and, unless a record
+ * already exists, creates a fresh token + record and emails the link.
  * Shared by both the CSV bulk importer (importCycle.ts) and the dashboard's
  * single-employee "Add" action.
  */
@@ -32,11 +33,12 @@ export async function upsertEmployeeAndSendLink(
   const env = getEnv();
 
   // Not a plain prisma.employee.upsert({ where: { email } }) — email is only
-  // unique among recordType="employee" rows (a spouse may share its
-  // employee's email), so a lookup keyed on email alone could match a
-  // same-email spouse row instead of the real employee.
+  // unique among recordType="employee" rows within one cycle (a spouse may
+  // share its employee's email, and the same person has a row in every
+  // cycle), so a lookup keyed on email alone could match a same-email spouse
+  // row or last year's row instead of this cycle's employee.
   const existingEmployee = await prisma.employee.findFirst({
-    where: { email: input.email, recordType: "employee" },
+    where: { email: input.email, cycleYear: input.cycleYear, recordType: "employee" },
   });
   const employee = existingEmployee
     ? await prisma.employee.update({
@@ -52,16 +54,15 @@ export async function upsertEmployeeAndSendLink(
           email: input.email,
           fullName: input.fullName,
           employeeIdExternal: input.employeeIdExternal,
+          cycleYear: input.cycleYear,
           active: true,
         },
       });
 
   // If this employee already has a linked spouse roster row (recordType
-  // "spouse"), make sure it has a PhysicalRecord for this cycle too — e.g.
-  // the spouse was linked after this employee's own record already existed
-  // for an earlier cycle, or a re-run needs to catch it up. Idempotent, and
-  // deliberately runs regardless of whether the employee's own record below
-  // already exists for this cycle.
+  // "spouse"), make sure it has a PhysicalRecord too — e.g. a re-run needs
+  // to catch it up. Idempotent, and deliberately runs regardless of whether
+  // the employee's own record below already exists.
   const linkedSpouse = await prisma.employee.findFirst({ where: { recordType: "spouse", linkedEmployeeId: employee.id } });
   if (linkedSpouse) {
     await ensureSpousePhysicalRecordForCycle(prisma, linkedSpouse.id, input.cycleYear);
@@ -156,8 +157,9 @@ export interface UpsertSpouseInput {
   fullName: string;
   email?: string;
   employeeIdExternal?: string;
+  // The primary employee's row. The spouse takes that row's cycleYear — a
+  // spouse always belongs to the same cycle census as its employee.
   linkedEmployeeId: string;
-  cycleYear: number;
 }
 
 export interface UpsertSpouseResult {
@@ -175,6 +177,12 @@ export interface UpsertSpouseResult {
  * employee).
  */
 export async function upsertSpouseRecord(prisma: PrismaClient, input: UpsertSpouseInput): Promise<UpsertSpouseResult> {
+  const primary = await prisma.employee.findUnique({ where: { id: input.linkedEmployeeId } });
+  if (!primary) {
+    throw new Error(`No employee found with id ${input.linkedEmployeeId}`);
+  }
+  const cycleYear = primary.cycleYear;
+
   const existingSpouse = await prisma.employee.findUnique({ where: { linkedEmployeeId: input.linkedEmployeeId } });
 
   const employee = existingSpouse
@@ -195,10 +203,11 @@ export async function upsertSpouseRecord(prisma: PrismaClient, input: UpsertSpou
           active: true,
           recordType: "spouse",
           linkedEmployeeId: input.linkedEmployeeId,
+          cycleYear,
         },
       });
 
-  const { recordCreated } = await ensureSpousePhysicalRecordForCycle(prisma, employee.id, input.cycleYear);
+  const { recordCreated } = await ensureSpousePhysicalRecordForCycle(prisma, employee.id, cycleYear);
   return { employeeId: employee.id, recordCreated };
 }
 
@@ -492,8 +501,10 @@ async function purgeRecordsAndBlobs(prisma: PrismaClient, blobStorage: BlobStora
 }
 
 /**
- * Full purge: deletes the employee, every physical_records row across all
- * cycle years, and any uploaded blobs. Blob deletion is best-effort — an
+ * Full purge: deletes the employee row, its physical_records, and any
+ * uploaded blobs. An employee row belongs to a single cycle (each cycle has
+ * its own census), so this removes the person from that cycle only — their
+ * rows in other cycles are untouched. Blob deletion is best-effort — an
  * orphaned blob is low-stakes, a delete stuck behind a flaky storage call
  * isn't, so failures are logged, not thrown. Irreversible; the caller is
  * responsible for confirming with the user.

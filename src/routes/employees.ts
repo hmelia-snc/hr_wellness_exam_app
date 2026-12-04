@@ -36,35 +36,76 @@ function toEmployeeRows(employees: RosterRow[]): EmployeeRow[] {
   }));
 }
 
-/** Options for the "associate with employee" selector when adding a spouse. */
-async function activeEmployeeOptions(prisma: PrismaClient): Promise<{ id: string; fullName: string }[]> {
+/** Options for the "associate with employee" selector when adding a spouse (this cycle's census only). */
+async function activeEmployeeOptions(prisma: PrismaClient, cycleYear: number): Promise<{ id: string; fullName: string }[]> {
   const employees = await prisma.employee.findMany({
-    where: { recordType: "employee", active: true },
+    where: { recordType: "employee", active: true, cycleYear },
     select: { id: true, fullName: true },
     orderBy: { fullName: "asc" },
   });
   return employees;
 }
 
+/** Parses a positive-integer year from a query/body value, or undefined. */
+function parseYear(value: unknown): number | undefined {
+  const year = typeof value === "string" ? Number(value) : typeof value === "number" ? value : NaN;
+  return Number.isInteger(year) && year > 0 ? year : undefined;
+}
+
+/** Where to send the user after acting on a row: back to the same cycle's listing. */
+function listingUrl(year: number | undefined, params: Record<string, string> = {}): string {
+  const query = new URLSearchParams(params);
+  if (year) query.set("year", String(year));
+  const qs = query.toString();
+  return `/dashboard/employees${qs ? `?${qs}` : ""}`;
+}
+
 export function createEmployeesRouter(prisma: PrismaClient, emailSender: EmailSender, blobStorage: BlobStorage): Router {
   const router = Router();
 
+  /** Every cycle year that has a census, plus the upcoming/default one, newest first. */
+  async function availableYears(selected: number): Promise<number[]> {
+    const rows = await prisma.employee.findMany({ select: { cycleYear: true }, distinct: ["cycleYear"] });
+    return [...new Set([...rows.map((r) => r.cycleYear), defaultCycleYear(), selected])].sort((a, b) => b - a);
+  }
+
+  /** Renders the census for one cycle year. */
+  async function renderListing(
+    req: Request,
+    year: number,
+    extra: Partial<Parameters<typeof renderEmployeesPage>[0]> = {}
+  ): Promise<string> {
+    const employees = await prisma.employee.findMany({
+      where: { cycleYear: year },
+      orderBy: { fullName: "asc" },
+      include: { linkedEmployee: { select: { fullName: true } }, spouseRecords: { select: { id: true, fullName: true } } },
+    });
+    return renderEmployeesPage({
+      hrUser: req.session.hrUser!,
+      cycleYear: year,
+      availableYears: await availableYears(year),
+      importCycleYear: defaultCycleYear(),
+      employees: toEmployeeRows(employees),
+      employeeOptions: await activeEmployeeOptions(prisma, year),
+      ...extra,
+    });
+  }
+
   router.get("/", requireHrAuth, async (req: Request, res: Response, next: NextFunction) => {
     try {
-      const employees = await prisma.employee.findMany({
-        orderBy: { fullName: "asc" },
-        include: { linkedEmployee: { select: { fullName: true } }, spouseRecords: { select: { id: true, fullName: true } } },
-      });
+      // Default to the newest cycle that has a census; fall back to the
+      // upcoming cycle when nothing has been imported yet.
+      let year = parseYear(req.query.year);
+      if (!year) {
+        const newest = await prisma.employee.findMany({ select: { cycleYear: true }, distinct: ["cycleYear"] });
+        year = newest.length ? Math.max(...newest.map((r) => r.cycleYear)) : defaultCycleYear();
+      }
       const addResult =
         req.query.added === "added" || req.query.added === "exists" || req.query.added === "added_email_failed"
           ? req.query.added
           : undefined;
       res.send(
-        renderEmployeesPage({
-          hrUser: req.session.hrUser!,
-          defaultCycleYear: defaultCycleYear(),
-          employees: toEmployeeRows(employees),
-          employeeOptions: await activeEmployeeOptions(prisma),
+        await renderListing(req, year, {
           addResult,
           deleted: req.query.deleted === "1",
           bulkDeleted: typeof req.query.bulkDeleted === "string" ? Number(req.query.bulkDeleted) || undefined : undefined,
@@ -86,7 +127,8 @@ export function createEmployeesRouter(prisma: PrismaClient, emailSender: EmailSe
 
   router.post("/", requireHrAuth, async (req: Request, res: Response, next: NextFunction) => {
     try {
-      const { recordType, fullName, email, employeeIdExternal, cycleYear, linkedEmployeeId } = req.body ?? {};
+      const { recordType, fullName, email, employeeIdExternal, linkedEmployeeId } = req.body ?? {};
+      const cycleYear = parseYear(req.body?.cycleYear);
       if (!fullName || !cycleYear) {
         res.status(400).send("fullName and cycleYear are required.");
         return;
@@ -97,14 +139,18 @@ export function createEmployeesRouter(prisma: PrismaClient, emailSender: EmailSe
           res.status(400).send("Select which employee this spouse belongs to.");
           return;
         }
+        const primary = await prisma.employee.findUnique({ where: { id: linkedEmployeeId } });
+        if (!primary || primary.cycleYear !== cycleYear) {
+          res.status(400).send("That employee is not in this cycle's census.");
+          return;
+        }
         await upsertSpouseRecord(prisma, {
           fullName,
           email: email || undefined,
           employeeIdExternal: employeeIdExternal || undefined,
           linkedEmployeeId,
-          cycleYear: Number(cycleYear),
         });
-        res.redirect(303, "/dashboard/employees?added=added");
+        res.redirect(303, listingUrl(cycleYear, { added: "added" }));
         return;
       }
 
@@ -116,10 +162,10 @@ export function createEmployeesRouter(prisma: PrismaClient, emailSender: EmailSe
         fullName,
         email,
         employeeIdExternal: employeeIdExternal || undefined,
-        cycleYear: Number(cycleYear),
+        cycleYear,
       });
       const added = !result.recordCreated ? "exists" : result.emailSent ? "added" : "added_email_failed";
-      res.redirect(303, `/dashboard/employees?added=${added}`);
+      res.redirect(303, listingUrl(cycleYear, { added }));
     } catch (err) {
       next(err);
     }
@@ -131,7 +177,7 @@ export function createEmployeesRouter(prisma: PrismaClient, emailSender: EmailSe
         res.status(400).send("No CSV file uploaded.");
         return;
       }
-      const cycleYear = Number(req.body?.cycleYear);
+      const cycleYear = parseYear(req.body?.cycleYear);
       if (!cycleYear) {
         res.status(400).send("cycleYear is required.");
         return;
@@ -143,19 +189,7 @@ export function createEmployeesRouter(prisma: PrismaClient, emailSender: EmailSe
         uploadedBy: req.session.hrUser!.email,
       });
 
-      const employees = await prisma.employee.findMany({
-        orderBy: { fullName: "asc" },
-        include: { linkedEmployee: { select: { fullName: true } }, spouseRecords: { select: { id: true, fullName: true } } },
-      });
-      res.send(
-        renderEmployeesPage({
-          hrUser: req.session.hrUser!,
-          defaultCycleYear: cycleYear,
-          employees: toEmployeeRows(employees),
-          employeeOptions: await activeEmployeeOptions(prisma),
-          importResult: result,
-        })
-      );
+      res.send(await renderListing(req, cycleYear, { importResult: result }));
     } catch (err) {
       next(err);
     }
@@ -163,8 +197,8 @@ export function createEmployeesRouter(prisma: PrismaClient, emailSender: EmailSe
 
   router.post("/:id/deactivate", requireHrAuth, async (req: Request, res: Response, next: NextFunction) => {
     try {
-      await prisma.employee.update({ where: { id: req.params.id }, data: { active: false } });
-      res.redirect(303, "/dashboard/employees");
+      const employee = await prisma.employee.update({ where: { id: req.params.id }, data: { active: false } });
+      res.redirect(303, listingUrl(employee.cycleYear));
     } catch (err) {
       next(err);
     }
@@ -172,8 +206,8 @@ export function createEmployeesRouter(prisma: PrismaClient, emailSender: EmailSe
 
   router.post("/:id/reactivate", requireHrAuth, async (req: Request, res: Response, next: NextFunction) => {
     try {
-      await prisma.employee.update({ where: { id: req.params.id }, data: { active: true } });
-      res.redirect(303, "/dashboard/employees");
+      const employee = await prisma.employee.update({ where: { id: req.params.id }, data: { active: true } });
+      res.redirect(303, listingUrl(employee.cycleYear));
     } catch (err) {
       next(err);
     }
@@ -181,8 +215,10 @@ export function createEmployeesRouter(prisma: PrismaClient, emailSender: EmailSe
 
   router.post("/:id/delete", requireHrAuth, async (req: Request, res: Response, next: NextFunction) => {
     try {
+      // Read the cycle first: after the delete the row is gone.
+      const employee = await prisma.employee.findUnique({ where: { id: req.params.id } });
       await deleteEmployee(prisma, blobStorage, req.params.id);
-      res.redirect(303, "/dashboard/employees?deleted=1");
+      res.redirect(303, listingUrl(employee?.cycleYear, { deleted: "1" }));
     } catch (err) {
       next(err);
     }
@@ -191,10 +227,13 @@ export function createEmployeesRouter(prisma: PrismaClient, emailSender: EmailSe
   router.post("/bulk-delete", requireHrAuth, async (req: Request, res: Response, next: NextFunction) => {
     try {
       const ids = toIdArray(req.body?.ids);
+      // The listing shows one cycle at a time; the form carries it so we can
+      // send the user back to the same cycle.
+      const year = parseYear(req.body?.year);
       for (const id of ids) {
         await deleteEmployee(prisma, blobStorage, id);
       }
-      res.redirect(303, `/dashboard/employees?bulkDeleted=${ids.length}`);
+      res.redirect(303, listingUrl(year, { bulkDeleted: String(ids.length) }));
     } catch (err) {
       next(err);
     }

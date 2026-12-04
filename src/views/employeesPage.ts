@@ -22,7 +22,15 @@ export type AddResult = "added" | "exists" | "added_email_failed";
 
 export interface EmployeesPageProps {
   hrUser: HrUser;
-  defaultCycleYear: number;
+  // The cycle whose census is being shown. Each cycle has its own employee
+  // listing, so everything on this page (the table, the add form, the spouse
+  // selector, delete/deactivate) acts on this cycle only.
+  cycleYear: number;
+  // Every cycle that has a census (plus the upcoming one), for the picker.
+  availableYears: number[];
+  // Pre-filled year on the CSV upload form — usually the upcoming cycle, since
+  // importing is how a new cycle's census is created.
+  importCycleYear: number;
   employees: EmployeeRow[];
   // Active employee-type rows, for the "associate with employee" selector
   // shown when adding a spouse.
@@ -44,6 +52,9 @@ const EXTRA_STYLES = `
   .status-spouse { background: ${BRAND.redTint10}; color: ${BRAND.darkRed}; }
   .linked-note { font-size: 0.75rem; color: #666; margin-top: 0.15rem; }
   .nav-line { margin: 0.5rem 0 1rem; }
+  .year-select-form { display: inline-flex; align-items: center; gap: 0.4rem; margin: 0 0 1rem; }
+  .year-select-form label { font-weight: 500; }
+  .year-select-form select { font-family: inherit; font-size: 0.95rem; padding: 0.3rem 0.5rem; border-radius: 6px; border: 1px solid #ccc; }
   .nav-line a { color: ${BRAND.red}; font-weight: 500; text-decoration: none; }
   .session-line { color: #666; font-size: 0.9rem; }
   .session-line a { color: ${BRAND.red}; }
@@ -119,6 +130,7 @@ const EXTRA_STYLES = `
   @media (prefers-color-scheme: dark) {
     th, td { border-bottom-color: #3a3836; }
     .status-inactive { background: #333230; color: #ccc; }
+    .year-select-form select { background: #232120; color: #ededed; border-color: #45423f; }
     .status-employee { background: #333230; color: #ccc; }
     .linked-note { color: #999; }
     .session-line { color: #aaa; }
@@ -179,7 +191,7 @@ export function renderEmployeesPage(props: EmployeesPageProps): string {
     .map((e) => {
       const toggleAction = e.active ? "deactivate" : "reactivate";
       const toggleLabel = e.active ? "Deactivate" : "Reactivate";
-      const confirmMessage = `Permanently delete ${e.fullName}? This cannot be undone.`;
+      const confirmMessage = `Permanently delete ${e.fullName} from the ${props.cycleYear} cycle? Other cycles are not affected. This cannot be undone.`;
       const confirmAttr = escapeHtml(JSON.stringify(confirmMessage));
       const nameCell =
         e.recordType === "spouse"
@@ -203,12 +215,22 @@ export function renderEmployeesPage(props: EmployeesPageProps): string {
     })
     .join("");
 
+  const yearOptions = props.availableYears
+    .map((y) => `<option value="${y}"${y === props.cycleYear ? " selected" : ""}>${y}</option>`)
+    .join("");
+
   const body = `
-<h1>Manage Employees</h1>
+<h1>Manage Employees — ${props.cycleYear} Cycle</h1>
 <p class="session-line">Signed in as ${escapeHtml(props.hrUser.name)} (${escapeHtml(
     props.hrUser.email
   )}) &middot; <a href="/auth/logout">Sign out</a></p>
-<p class="nav-line"><a href="/dashboard">← Back to status dashboard</a></p>
+<p class="nav-line"><a href="/dashboard?year=${props.cycleYear}">← Back to status dashboard</a></p>
+<form class="year-select-form" method="get" action="/dashboard/employees">
+  <label for="year">Cycle year</label>
+  <select id="year" name="year" onchange="this.form.submit()">${yearOptions}</select>
+  <noscript><button type="submit">Go</button></noscript>
+</form>
+<p class="session-line">Each cycle has its own employee listing. Deactivating or deleting someone here affects the ${props.cycleYear} cycle only.</p>
 
 ${addNotice}
 ${importNotice}
@@ -238,7 +260,7 @@ ${bulkDeletedNotice}
         </div>
       </div>
       <div><label for="employeeIdExternal">Employee ID (optional)</label><input type="text" id="employeeIdExternal" name="employeeIdExternal" /></div>
-      <div><label for="cycleYear">Cycle year</label><input type="number" id="cycleYear" name="cycleYear" value="${props.defaultCycleYear}" required /></div>
+      <div><label for="cycleYear">Cycle year</label><input type="number" id="cycleYear" name="cycleYear" value="${props.cycleYear}" readonly title="Switch the cycle year above to add to a different cycle" /></div>
       <div><button type="submit">Add</button></div>
     </div>
   </form>
@@ -250,13 +272,14 @@ ${bulkDeletedNotice}
   <form method="post" action="/dashboard/employees/import" enctype="multipart/form-data">
     <div class="inline-fields">
       <div><label for="csv">CSV file</label><input type="file" id="csv" name="csv" accept=".csv" required /></div>
-      <div><label for="importCycleYear">Cycle year</label><input type="number" id="importCycleYear" name="cycleYear" value="${props.defaultCycleYear}" required /></div>
+      <div><label for="importCycleYear">Cycle year</label><input type="number" id="importCycleYear" name="cycleYear" value="${props.importCycleYear}" required /></div>
       <div><button type="submit">Upload</button></div>
     </div>
   </form>
 </div>
 
 <form id="bulk-form" method="post">
+  <input type="hidden" name="year" value="${props.cycleYear}" />
   <div class="bulk-toolbar">
     <span class="bulk-toolbar-label">With selected:</span>
     <button type="submit" formaction="/dashboard/employees/bulk-delete" class="delete-button" onclick="return confirmBulkDelete()">Delete Selected</button>
@@ -269,7 +292,7 @@ ${bulkDeletedNotice}
         <th>Name</th><th>Email</th><th>External ID</th><th>Type</th><th>Status</th><th>Linked Spouse</th><th></th>
       </tr>
     </thead>
-    <tbody>${rows || `<tr><td colspan="8">No records yet.</td></tr>`}</tbody>
+    <tbody>${rows || `<tr><td colspan="8">No records in the ${props.cycleYear} cycle yet — upload a CSV above to create its census.</td></tr>`}</tbody>
   </table>
   </div>
 </form>

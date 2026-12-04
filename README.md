@@ -117,13 +117,16 @@ table; Reject Selected applies one shared reason to every selected record.
 Resend/Reject silently skip any selected row whose employee is inactive.
 
 **Manage Employees** (`/dashboard/employees`, linked from the main
-dashboard) — add a single employee (name/email/optional external
-ID/cycle year, immediately creates a record and sends the link) or upload a
-CSV (same underlying `importCycle` the CLI uses), deactivate/reactivate any
-employee (`Employee.active`, a soft toggle — historical records/files are
-untouched, they just stop being included in future cycle imports), and
-bulk-delete via row checkboxes + a "Delete Selected" button (a full purge —
-see `deleteEmployee`, irreversible).
+dashboard) — **each cycle year has its own employee listing (census)**; a
+year picker switches between them. Add a single employee (name/email/optional
+external ID, immediately creates a record in the selected cycle and sends the
+link) or upload a CSV (same underlying `importCycle` the CLI uses — importing
+into a new year creates that year's census), deactivate/reactivate an
+employee (`Employee.active`, a soft toggle), and bulk-delete via row
+checkboxes + a "Delete Selected" button (a full purge — see `deleteEmployee`,
+irreversible). Deactivating or deleting someone only affects the cycle being
+viewed: the same person is a separate `Employee` row (with `cycleYear`) in each
+cycle, so their other cycles are untouched.
 
 Not yet built: per-record file view, resolving a `needs_review` case
 directly from the dashboard, CSV export.
@@ -261,9 +264,12 @@ variants also covered in the guidelines document):
   single "Add employee" form — one implementation instead of three copies.
   `resendLink` (same file) generates a fresh token and fully resets a
   record's uploaded-file/received/completed state back to a clean `sent`.
-- **"Remove employee" is a soft toggle** (`Employee.active`), not a delete —
-  historical `PhysicalRecord`s and their uploaded files are untouched;
-  deactivating just excludes them from future cycle imports.
+- **Each cycle has its own census.** `Employee.cycleYear` makes an employee
+  row (and its spouse row and `PhysicalRecord`) belong to exactly one cycle;
+  the same person gets a new row each cycle. "Remove employee" is a soft
+  toggle (`Employee.active`) per cycle, and delete purges that cycle's row
+  only. Trade-off: edits to a person (name, email) apply to the cycle being
+  edited, not retroactively to earlier cycles.
 
 ## Not yet built (later steps per the spec)
 
