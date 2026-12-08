@@ -10,22 +10,35 @@ Build order from the spec:
 - **Step 1:** data model, CSV import, token generation, email send (status → `sent`)
 - **Step 2:** the employee-facing `/wellness-exam/{token}` page — pick a language,
   download the blank form, upload the completed one (no name/email re-entry
-  needed — the unique token is the identity), status → `received`. Once
+  needed — the unique token is the identity), status → `needs_review`. Once
   uploaded, the document previews inline next to the form.
 - **Step 4 (partial):** a secured `/dashboard` — status table with a Resend
   action per record, plus `/dashboard/employees` for adding/deactivating
   employees and CSV bulk import. Auth defaults to a local dev bypass
   (`AUTH_MODE=mock`); production runs `AUTH_MODE=entra`.
 
-Verification (step 3) isn't built. Step 5 (CSV export) isn't built; resend
-already is (see the HR dashboard section below).
+Automatic form checking (OCR, advisory only) and CSV export are built; see
+the HR dashboard section and DEPLOYMENT.md.
+
+### How statuses work
+
+| Status | Meaning | How it gets there |
+|---|---|---|
+| `sent` | Link issued, nothing uploaded | Import/add, or HR **Resend** (which also clears any upload) |
+| `needs_review` | A form was uploaded and waits for HR | Employee/spouse upload. OCR only adds a note; it never approves |
+| `rejected` | HR sent it back with a reason | HR **Reject** (emails the reason; the employee uploads again) |
+| `completed` | HR approved it | HR **Approve** — the only way. Needs an uploaded file in `needs_review` |
+| `received` | Legacy name for "uploaded" | Nothing writes it any more; old rows still work |
+
+The dashboard also shows a derived **Waiting on Spouse** when an employee is
+approved but their spouse's form isn't. The rules live in `src/lib/status.ts`.
 
 See [DEPLOYMENT.md](DEPLOYMENT.md) for getting this running on Azure App
 Service.
 
 ## Prerequisites
 
-- Node.js 20+ and npm
+- Node.js 22 (the deployed runtime; `engines` allows 20+) and npm
 - Docker (for local SQL Server + Azurite, matching Azure SQL and Blob Storage)
 
 ## Setup
@@ -82,10 +95,16 @@ Serves `http://localhost:3000/wellness-exam/{token}`. The page:
 - once uploaded, previews the document inline next to the form
   (`GET /wellness-exam/{token}/uploaded-file` — `<img>` for JPG/PNG, the browser's
   native PDF viewer via `<iframe>` for PDFs)
-- shows a blocked page (no download/upload) once `status = 'completed'`, or
-  once the token is past `tokenExpiresAt`
-- is rate-limited (60 requests / 15 min per IP) per the spec's
-  token-enumeration note
+- shows a blocked page (no download/upload) once the form is `completed` —
+  unless a linked spouse's form is still outstanding, in which case the same
+  link keeps working for them — or once the token is past `tokenExpiresAt`
+  (the expired page shows the HR mailbox)
+- shows a rejected form's reason (and a rejected spouse form's), states the
+  upload size limit, checks size/type in the browser before a slow upload, and
+  disables the button on submit so a double tap can't upload twice
+- rate-limits *failed* requests only (60 per 15 min per IP) per the spec's
+  token-enumeration note, so many employees behind one office IP aren't locked
+  out by normal use
 
 ## HR dashboard (step 4, partial)
 
@@ -93,11 +112,13 @@ Same `npm run dev` server. Visit `http://localhost:3000/dashboard` —
 unauthenticated requests redirect to `/auth/login`. In the default
 `AUTH_MODE=mock`, click "Sign in as Dev HR User" (no real credential check);
 in `AUTH_MODE=entra`, this redirects to a real Microsoft sign-in. Once in,
-`/dashboard?year=2026&status=received` shows every employee's status for that
+`/dashboard?year=2026&status=needs_review` shows every employee's status for that
 cycle with sent/received/completed timestamps, filterable by status, plus a
 **Resend** button per row — regenerates that record's token (invalidating
-the old link), clears any uploaded-file/received/completed state, resets
-status to `sent`, and re-sends the email. Works from any status.
+the old link), clears any uploaded-file/received/completed state, deletes the
+old file, resets status to `sent`, and re-sends the email. Works from any
+status, and asks for confirmation when something would be discarded. Approve,
+Reject, View file and Export CSV are covered in DEPLOYMENT.md.
 
 **Get Link** button per row — shows the employee's *existing* link (their
 token is stored in plain text alongside its hash — see "Token storage"
@@ -128,8 +149,9 @@ irreversible). Deactivating or deleting someone only affects the cycle being
 viewed: the same person is a separate `Employee` row (with `cycleYear`) in each
 cycle, so their other cycles are untouched.
 
-Not yet built: per-record file view, resolving a `needs_review` case
-directly from the dashboard, CSV export.
+Approve only works on a record that has an uploaded file awaiting review
+(bulk Approve skips the rest and reports how many). Reject and "Get Link" never
+discard an upload — if the link has expired they only replace the token.
 
 ## Tests
 
@@ -137,11 +159,13 @@ directly from the dashboard, CSV export.
 npm test
 ```
 
-47 tests across token generation/hashing, CSV parsing, the import service's
-orchestration + idempotency, token validation, the `/wellness-exam/*` routes, and
-the `/dashboard` + `/auth` routes (via `supertest` against the Express app
-with a fake Prisma client and a fake blob storage backend) — none require a
-live database, SQL Server, or Azurite.
+200+ tests across token generation/hashing, CSV parsing, the import service's
+orchestration + idempotency, token validation, OCR note handling, the
+`/wellness-exam/*` routes, and the `/dashboard`, `/dashboard/employees` and
+`/auth` routes (including a mocked Entra sign-in), via `supertest` against the
+Express app with a fake Prisma client and a fake blob storage backend — none
+require a live database, SQL Server, or Azurite. CI also runs `tsc --noEmit`
+(which covers `test/`).
 
 ## What's verified
 
@@ -163,7 +187,7 @@ just fakes/mocks:
 - The full dashboard auth flow: unauthenticated redirect → dev sign-in →
   authenticated status table with real seeded data → status filter working
 - `npm install` / `npm audit`: 0 vulnerabilities; `tsc --noEmit` / `npm run
-  build` clean; all 47 tests pass
+  build` clean; all tests pass (the count has grown since this was written)
 
 Still not verified (no Entra app registration / real Azure Storage account
 available yet):
@@ -271,13 +295,10 @@ variants also covered in the guidelines document):
   only. Trade-off: edits to a person (name, email) apply to the cycle being
   edited, not retroactively to earlier cycles.
 
-## Not yet built (later steps per the spec)
+## Not built yet
 
-- Verification job (LLM-vision or Document Intelligence) → `completed` /
-  `needs_review` (step 3) — the upload route has a single comment marking
-  where this hooks in
-- Rest of the HR dashboard (step 4): per-record file view, mark
-  `needs_review` completed directly (resend already covers "reset and
-  re-upload"), CSV export
-- Audit logging of *HR* access to uploaded files — meaningful once the
-  dashboard has a per-record file view to log access to
+- A UI to browse the file-access audit log, and a general audit log of HR
+  actions (approve, reject, resend, delete, export)
+- Alerting on failed background work (OCR failures are now noted on the record
+  and re-tried by a sweep, but nothing pages anyone)
+- A preview/confirm step and background queue for CSV import

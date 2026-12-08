@@ -28,7 +28,7 @@ credentials, `NPM_CONFIG_PRODUCTION=false`).
 Edit the variables at the top of the script first (resource group name,
 region, app name — several must be **globally unique** across all of Azure,
 the script has comments marking which). Creates: an App Service plan + Linux
-Node 20 web app, an Azure SQL logical server + database + firewall rule, a
+Node 22 web app, an Azure SQL logical server + database + firewall rule, a
 Storage account + private blob container, a Document Intelligence resource
 (OCR verification of uploaded forms, free F0 tier), and sets most of the App
 Service Application Settings automatically (`DATABASE_URL`,
@@ -152,8 +152,10 @@ HR Dashboard link).
 Uploaded forms are automatically checked via Azure AI Document Intelligence
 (`VERIFICATION_MODE=azure`, set by the provisioning script): the employee's
 upload gets OCR'd with the prebuilt "read" model right after it lands, and
-the record auto-transitions to `completed` or `needs_review` based on four
-presence checks (`src/lib/verification/azureVerifier.ts`):
+the result is written as an advisory **note** on the record (never a status
+change — every upload goes to `needs_review` and only an HR **Approve**
+completes it), based on four presence checks
+(`src/lib/verification/azureVerifier.ts`):
 
 1. **Correct form** — the OCR'd text contains a recognizable heading from
    the actual Wellness Exam Verification Form (English or Spanish).
@@ -204,29 +206,40 @@ verification needs `DOCUMENT_INTELLIGENCE_ENDPOINT`/`DOCUMENT_INTELLIGENCE_KEY`,
 which the provisioning script generates automatically (F0 free tier: 500
 pages/month, well above what one company's annual physical cycle needs).
 
+If the check itself fails (service down, file unreadable), the record gets the
+note "Automatic check could not run — please review this file yourself."
+instead of nothing. The check runs inside the app process right after the
+upload response, so a restart or deploy in those few seconds loses it; a sweep
+(60 seconds after start, then hourly, at most 25 per run) re-runs it for any
+`needs_review` upload that has a file but no note.
+
 ## Employee and spouse forms are reviewed independently
 
-The four OCR checks above only ever run on the *employee's* own upload —
-the spouse's file (when `Employee.needsSpouseForm` is set) has never gone
-through OCR, and originally had no review state at all beyond "a file is
-there or it isn't." HR now approves or rejects each side separately from
-the dashboard: **Approve Employee**/**Reject Employee** for the OCR-checked
-upload (unchanged — labeled plain "Approve"/"Reject" when there's no spouse
-form to disambiguate from), and **Approve Spouse**/**Reject Spouse** for the
-spouse's, tracked in its own `spouseStatus`/`spouseRejectionReason`/etc.
-fields (`prisma/schema.prisma`) rather than reusing the employee's. Rejecting
-either side clears that side's `receivedAt` (so progress correctly reverts
-to "not received") and emails the employee — who resubmits through the same
-existing link either way, since the spouse has no separate login of their
-own — with wording that says which side needs fixing
-(`RejectionEmail.submitterRole`). A resubmission on either side also clears
-that side's stale rejection reason, so a corrected-and-approved form doesn't
-keep showing an old rejection message on the dashboard.
+A spouse is its own roster row (`Employee.recordType = 'spouse'`, linked to the
+employee by `linkedEmployeeId`) with its own `PhysicalRecord` per cycle, so HR
+approves or rejects each form separately from the dashboard, with the same
+**Approve**/**Reject** buttons on each row. The spouse has no login of their
+own: both forms are uploaded through the employee's one link, which is why the
+link keeps working for the spouse after the employee's form is approved. The
+spouse's own upload gets the same advisory OCR note. Rejecting a record clears
+its `receivedAt`, emails the reason, and keeps the uploaded file so HR can
+still view what was rejected; the employee (and, for a spouse's form, the
+employee's page) shows the reason and the employee resubmits through the same
+link. A resubmission clears the old reason and the old OCR note and deletes the
+replaced file.
+
+## Each cycle has its own census
+
+`Employee.cycleYear`: the same person is a separate employee row in each
+cycle (and so are their spouse row and records). Manage Employees shows one
+cycle at a time; deactivating or deleting someone affects that cycle only.
+Importing a CSV into a new year creates that year's census. Spouse rows in a
+CSV link to their employee by `employee_id_external` within the same cycle.
 
 ## File access audit log and CSV export
 
 Every time an uploaded form is viewed — HR opening it from the dashboard's
-**View file**/**View spouse file** links, or the employee viewing their own
+**View file** links, or the employee viewing their own
 upload on their `/wellness-exam/:token` page — a row is written to the
 `file_access_logs` table (`src/services/fileAccessLog.ts`): who viewed it
 and when. There's no UI to browse this yet; query the table directly if an
