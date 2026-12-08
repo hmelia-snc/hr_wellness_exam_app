@@ -191,7 +191,8 @@ export function renderEmployeesPage(props: EmployeesPageProps): string {
     .map((e) => {
       const toggleAction = e.active ? "deactivate" : "reactivate";
       const toggleLabel = e.active ? "Deactivate" : "Reactivate";
-      const confirmMessage = `Permanently delete ${e.fullName} from the ${props.cycleYear} cycle? Other cycles are not affected. This cannot be undone.`;
+      const spouseNote = e.spouseName ? ` Their spouse record (${e.spouseName}) will be deleted too.` : "";
+      const confirmMessage = `Permanently delete ${e.fullName} from the ${props.cycleYear} cycle?${spouseNote} Other cycles are not affected. This cannot be undone.`;
       const confirmAttr = escapeHtml(JSON.stringify(confirmMessage));
       const nameCell =
         e.recordType === "spouse"
@@ -470,7 +471,7 @@ ${bulkDeletedNotice}
       alert('Select at least one employee first.');
       return false;
     }
-    return confirm('Permanently delete ' + ids.length + ' employee(s)? This cannot be undone.');
+    return confirm('Permanently delete ' + ids.length + ' record(s) from the ${props.cycleYear} cycle? A spouse record linked to a selected employee is deleted with it. Other cycles are not affected. This cannot be undone.');
   }
 </script>
 `;

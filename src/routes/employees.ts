@@ -230,10 +230,13 @@ export function createEmployeesRouter(prisma: PrismaClient, emailSender: EmailSe
       // The listing shows one cycle at a time; the form carries it so we can
       // send the user back to the same cycle.
       const year = parseYear(req.body?.year);
+      // Count what was really deleted: selecting an employee and their spouse
+      // deletes both with the employee, so the spouse's own id finds nothing.
+      let deleted = 0;
       for (const id of ids) {
-        await deleteEmployee(prisma, blobStorage, id);
+        if (await deleteEmployee(prisma, blobStorage, id)) deleted++;
       }
-      res.redirect(303, listingUrl(year, { bulkDeleted: String(ids.length) }));
+      res.redirect(303, listingUrl(year, { bulkDeleted: String(deleted) }));
     } catch (err) {
       next(err);
     }

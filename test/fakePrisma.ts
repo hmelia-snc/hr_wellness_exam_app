@@ -22,6 +22,11 @@ export function createFakePrisma() {
   }
 
   const api: any = {
+    // Array form only (what the app uses): the operations were already
+    // started when the array was built, so just wait for them.
+    async $transaction(operations: Promise<unknown>[]) {
+      return Promise.all(operations);
+    },
     employee: {
       async upsert({ where, create, update }: any) {
         const existing = findEmployee(where);
@@ -152,7 +157,10 @@ export function createFakePrisma() {
         let results = physicalRecords.filter((r) => {
           if (where.cycleYear !== undefined && r.cycleYear !== where.cycleYear) return false;
           if (where.status !== undefined && r.status !== where.status) return false;
-          if (where.employeeId !== undefined && r.employeeId !== where.employeeId) return false;
+          if (where.employeeId !== undefined) {
+            const allowed = where.employeeId?.in ?? [where.employeeId];
+            if (!allowed.includes(r.employeeId)) return false;
+          }
           return true;
         });
         if (orderBy?.createdAt === "asc") {

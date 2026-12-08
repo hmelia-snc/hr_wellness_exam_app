@@ -263,15 +263,19 @@ describe("POST /dashboard/records/:id/resend", () => {
 });
 
 describe("POST /dashboard/records/:id/link", () => {
-  // When there's no usable existing token (none stored yet, or expired),
-  // this falls back to the old generate-and-invalidate behavior.
-  it("falls back to generating a fresh token when none is on file, resets to sent, shows the link, sends no email", async () => {
+  // When there's no usable existing token (none stored yet, or expired), a new
+  // one is issued — but the employee's submission must survive: only the link
+  // changes (looking at a link must never destroy a medical form).
+  it("falls back to a fresh token when none is on file, keeps the upload and status, shows the link, sends no email", async () => {
     const prisma = createFakePrisma();
     const emailSender = createFakeEmailSender();
+    const receivedAt = new Date();
     const { record } = await seedEmployeeAndRecord(prisma, {
       status: "needs_review",
-      receivedAt: new Date(),
+      receivedAt,
       uploadedFileUrl: "https://fake-blob.test/old-file.pdf",
+      uploadedBlobPath: "uploads/2026/rec-1/old-file.pdf",
+      verificationResult: "looks good",
       rawToken: null,
     });
     const app = createApp(prisma as any, createFakeBlobStorage(), emailSender);
@@ -286,11 +290,13 @@ describe("POST /dashboard/records/:id/link", () => {
     expect(res.text).toMatch(/brand-new/i);
 
     const updated = prisma._state.physicalRecords.find((r: any) => r.id === record.id);
-    expect(updated.status).toBe("sent");
     expect(updated.tokenHash).not.toBe("unused-hash");
-    expect(updated.sentAt).toBeNull();
-    expect(updated.receivedAt).toBeNull();
-    expect(updated.uploadedFileUrl).toBeNull();
+    expect(updated.rawToken).toBeTruthy();
+    expect(updated.status).toBe("needs_review");
+    expect(updated.receivedAt).toBe(receivedAt);
+    expect(updated.uploadedFileUrl).toBe("https://fake-blob.test/old-file.pdf");
+    expect(updated.uploadedBlobPath).toBe("uploads/2026/rec-1/old-file.pdf");
+    expect(updated.verificationResult).toBe("looks good");
     expect(emailSender.sent).toHaveLength(0);
   });
 
@@ -408,6 +414,7 @@ describe("POST /dashboard/records/:id/approve", () => {
     const { record } = await seedEmployeeAndRecord(prisma, {
       status: "needs_review",
       receivedAt: new Date(),
+      uploadedBlobPath: "uploads/2026/rec-1/form.pdf",
       verificationResult: "No handwritten signature detected — needs manual review.",
     });
     const app = createApp(prisma as any, createFakeBlobStorage(), createFakeEmailSender());
@@ -604,8 +611,16 @@ describe("POST /dashboard/records/:id/reject", () => {
 describe("Dashboard bulk actions", () => {
   it("bulk-approves selected records", async () => {
     const prisma = createFakePrisma();
-    const { record: r1 } = await seedEmployeeAndRecord(prisma, { status: "needs_review" }, { email: "a@example.com" });
-    const { record: r2 } = await seedEmployeeAndRecord(prisma, { id: "rec-2", status: "needs_review" }, { email: "b@example.com" });
+    const { record: r1 } = await seedEmployeeAndRecord(
+      prisma,
+      { status: "needs_review", uploadedBlobPath: "uploads/2026/rec-1/a.pdf" },
+      { email: "a@example.com" }
+    );
+    const { record: r2 } = await seedEmployeeAndRecord(
+      prisma,
+      { id: "rec-2", status: "needs_review", uploadedBlobPath: "uploads/2026/rec-2/b.pdf" },
+      { email: "b@example.com" }
+    );
     const app = createApp(prisma as any, createFakeBlobStorage(), createFakeEmailSender());
     const agent = request.agent(app);
     await agent.post("/auth/login").type("form").send({ returnTo: "/dashboard" });
@@ -615,7 +630,7 @@ describe("Dashboard bulk actions", () => {
       .type("form")
       .send({ ids: [r1.id, r2.id] });
     expect(res.status).toBe(303);
-    expect(res.headers.location).toBe("/dashboard?year=2026&bulkApproved=2");
+    expect(res.headers.location).toBe("/dashboard?year=2026&bulkApproved=2&bulkApprovedSkipped=0");
 
     const records = prisma._state.physicalRecords;
     expect(records.find((r: any) => r.id === r1.id).status).toBe("completed");
@@ -750,6 +765,7 @@ describe("Dashboard: linked spouse roster records show as their own row", () => 
       tokenHash: "spouse-hash-2",
       tokenExpiresAt: new Date(Date.now() + 1000 * 60 * 60 * 24 * 30),
       status: "needs_review",
+      uploadedBlobPath: "uploads/2026/spouse-rec-2/form.pdf",
       createdAt: new Date(),
     });
     const app = createApp(prisma as any, createFakeBlobStorage(), createFakeEmailSender());
@@ -1009,5 +1025,140 @@ describe("GET /dashboard/export", () => {
     expect(res.headers["content-disposition"]).toMatch(/hr-dashboard-2026-sent\.csv/);
     const lines = res.text.trim().split("\n");
     expect(lines).toHaveLength(1); // header only — the seeded record is needs_review, not sent
+  });
+});
+
+describe("approving only what can be approved", () => {
+  async function login(app: ReturnType<typeof createApp>) {
+    const agent = request.agent(app);
+    await agent.post("/auth/login").type("form").send({ returnTo: "/dashboard" });
+    return agent;
+  }
+
+  it("does not approve a record that never uploaded anything", async () => {
+    const prisma = createFakePrisma();
+    const { record } = await seedEmployeeAndRecord(prisma, { status: "sent" });
+    const agent = await login(createApp(prisma as any, createFakeBlobStorage(), createFakeEmailSender()));
+
+    const res = await agent.post(`/dashboard/records/${record.id}/approve?year=2026`);
+    expect(res.headers.location).toBe("/dashboard?year=2026&approveSkipped=1");
+    expect(prisma._state.physicalRecords.find((r: any) => r.id === record.id).status).toBe("sent");
+
+    const page = await agent.get("/dashboard?year=2026&approveSkipped=1");
+    expect(page.text).toMatch(/Nothing was approved/);
+  });
+
+  it("does not approve a rejected record or overwrite an approved one's review stamp", async () => {
+    const prisma = createFakePrisma();
+    const { record: rejected } = await seedEmployeeAndRecord(
+      prisma,
+      { status: "rejected", uploadedBlobPath: "uploads/x.pdf" },
+      { email: "r@example.com" }
+    );
+    const { record: done } = await seedEmployeeAndRecord(
+      prisma,
+      { id: "rec-done", status: "completed", reviewedBy: "someone.else@example.com", uploadedBlobPath: "uploads/y.pdf" },
+      { email: "d@example.com" }
+    );
+    const agent = await login(createApp(prisma as any, createFakeBlobStorage(), createFakeEmailSender()));
+
+    await agent.post(`/dashboard/records/${rejected.id}/approve?year=2026`);
+    await agent.post(`/dashboard/records/${done.id}/approve?year=2026`);
+    expect(prisma._state.physicalRecords.find((r: any) => r.id === rejected.id).status).toBe("rejected");
+    expect(prisma._state.physicalRecords.find((r: any) => r.id === done.id).reviewedBy).toBe("someone.else@example.com");
+  });
+
+  it("bulk approve approves only records awaiting review with a file, skips the rest, and reports both counts", async () => {
+    const prisma = createFakePrisma();
+    const { record: ready } = await seedEmployeeAndRecord(
+      prisma,
+      { status: "needs_review", uploadedBlobPath: "uploads/a.pdf" },
+      { email: "ready@example.com" }
+    );
+    const { record: neverUploaded } = await seedEmployeeAndRecord(
+      prisma,
+      { id: "rec-sent", status: "sent" },
+      { email: "sent@example.com" }
+    );
+    const { record: inactive } = await seedEmployeeAndRecord(
+      prisma,
+      { id: "rec-inactive", status: "needs_review", uploadedBlobPath: "uploads/b.pdf" },
+      { email: "inactive@example.com", active: false }
+    );
+    const agent = await login(createApp(prisma as any, createFakeBlobStorage(), createFakeEmailSender()));
+
+    const res = await agent
+      .post("/dashboard/bulk/approve?year=2026")
+      .type("form")
+      .send({ ids: [ready.id, neverUploaded.id, inactive.id] });
+    expect(res.headers.location).toBe("/dashboard?year=2026&bulkApproved=1&bulkApprovedSkipped=2");
+
+    const records = prisma._state.physicalRecords;
+    expect(records.find((r: any) => r.id === ready.id).status).toBe("completed");
+    expect(records.find((r: any) => r.id === neverUploaded.id).status).toBe("sent");
+    expect(records.find((r: any) => r.id === inactive.id).status).toBe("needs_review");
+
+    const page = await agent.get(res.headers.location);
+    expect(page.text).toMatch(/Approved 1 record\(s\)\. 2 skipped/);
+  });
+});
+
+describe("Reject / Resend never silently destroy a submission", () => {
+  async function login(app: ReturnType<typeof createApp>) {
+    const agent = request.agent(app);
+    await agent.post("/auth/login").type("form").send({ returnTo: "/dashboard" });
+    return agent;
+  }
+
+  it("rejecting after the link expired keeps the uploaded file so HR can still view it", async () => {
+    const prisma = createFakePrisma();
+    const { record } = await seedEmployeeAndRecord(prisma, {
+      status: "needs_review",
+      receivedAt: new Date(),
+      uploadedBlobPath: "uploads/2026/rec-1/form.pdf",
+      uploadedContentType: "application/pdf",
+      rawToken: "old-token",
+      tokenExpiresAt: new Date(Date.now() - 1000 * 60 * 60),
+    });
+    const emailSender = createFakeEmailSender();
+    const agent = await login(createApp(prisma as any, createFakeBlobStorage(), emailSender));
+
+    await agent.post(`/dashboard/records/${record.id}/reject?year=2026`).type("form").send({ reason: "Blurry" });
+
+    const updated = prisma._state.physicalRecords.find((r: any) => r.id === record.id);
+    expect(updated.status).toBe("rejected");
+    expect(updated.uploadedBlobPath).toBe("uploads/2026/rec-1/form.pdf");
+    expect(updated.rawToken).not.toBe("old-token");
+    expect(updated.tokenExpiresAt.getTime()).toBeGreaterThan(Date.now());
+    expect(emailSender.rejectionsSent).toHaveLength(1);
+  });
+
+  it("an explicit Resend clears the submission and deletes the file it no longer references", async () => {
+    const prisma = createFakePrisma();
+    const { record } = await seedEmployeeAndRecord(prisma, {
+      status: "needs_review",
+      receivedAt: new Date(),
+      uploadedBlobPath: "uploads/2026/rec-1/form.pdf",
+    });
+    const blobStorage = createFakeBlobStorage();
+    const agent = await login(createApp(prisma as any, blobStorage, createFakeEmailSender()));
+
+    await agent.post(`/dashboard/records/${record.id}/resend?year=2026`);
+    const updated = prisma._state.physicalRecords.find((r: any) => r.id === record.id);
+    expect(updated.uploadedBlobPath).toBeNull();
+    expect(blobStorage.deleted).toEqual(["uploads/2026/rec-1/form.pdf"]);
+  });
+
+  it("asks for confirmation before a single Resend that would discard an upload, but not on a plain 'sent' row", async () => {
+    const prisma = createFakePrisma();
+    await seedEmployeeAndRecord(prisma, { status: "needs_review", uploadedBlobPath: "uploads/a.pdf" }, { email: "a@example.com" });
+    await seedEmployeeAndRecord(prisma, { id: "rec-sent", status: "sent" }, { email: "b@example.com" });
+    const agent = await login(createApp(prisma as any, createFakeBlobStorage(), createFakeEmailSender()));
+
+    const page = await agent.get("/dashboard?year=2026");
+    const resendButtons = page.text.match(/<button[^>]*\/resend\?[^>]*>Resend<\/button>/g) ?? [];
+    expect(resendButtons).toHaveLength(2);
+    expect(resendButtons.filter((b) => b.includes("onclick=")).length).toBe(1);
+    expect(resendButtons.find((b) => b.includes("onclick="))).toContain("uploaded form, approval and review notes will be cleared");
   });
 });

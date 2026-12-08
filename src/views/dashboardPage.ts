@@ -41,7 +41,9 @@ export interface DashboardPageProps {
   statusFilter?: string;
   resendFailed?: boolean;
   rejectEmailFailed?: boolean;
+  approveSkipped?: boolean;
   bulkApproved?: number;
+  bulkApprovedSkipped?: number;
   bulkResent?: number;
   bulkResentFailed?: number;
   bulkResentSkipped?: number;
@@ -180,6 +182,12 @@ function filterLabel(status: string): string {
   return status.replace(/_/g, " ").toUpperCase();
 }
 
+// Resend issues a new link (the old one stops working) and clears whatever
+// was uploaded, approved or rejected. A record still in "sent" has nothing to
+// lose, so only the others get this prompt.
+const RESEND_WARNING =
+  "Resend a new link? The employee's current link will stop working and their uploaded form, approval and review notes will be cleared, so they must upload again.";
+
 export function renderDashboardPage(props: DashboardPageProps): string {
   const query = new URLSearchParams();
   query.set("year", String(props.cycleYear));
@@ -213,7 +221,9 @@ export function renderDashboardPage(props: DashboardPageProps): string {
       <td class="actions-cell">
         ${
           r.employeeActive
-            ? `<button type="submit" formaction="/dashboard/records/${encodeURIComponent(r.id)}/resend?${qs}" formmethod="post" class="small-button">Resend</button>
+            ? `<button type="submit" formaction="/dashboard/records/${encodeURIComponent(r.id)}/resend?${qs}" formmethod="post" class="small-button"${
+              r.status === "sent" ? "" : ` onclick="return confirm(${escapeHtml(JSON.stringify(RESEND_WARNING))})"`
+            }>Resend</button>
         <button type="submit" formaction="/dashboard/records/${encodeURIComponent(r.id)}/link?${qs}" formmethod="post" class="small-button">Get Link</button>`
             : `<span class="inactive-note">Employee inactive</span>`
         }
@@ -241,7 +251,7 @@ export function renderDashboardPage(props: DashboardPageProps): string {
   const notices: string[] = [];
   if (props.resendFailed) {
     notices.push(
-      `<div class="notice-error">The link was regenerated, but the email failed to send — check the server logs for details, or use "Get Link" to grab it manually.</div>`
+      `<div class="notice-error">The link was regenerated and the previous upload was cleared, but the email failed to send — check the server logs for details, or use "Get Link" to grab the new link and share it manually.</div>`
     );
   }
   if (props.rejectEmailFailed) {
@@ -249,8 +259,16 @@ export function renderDashboardPage(props: DashboardPageProps): string {
       `<div class="notice-error">The record was rejected, but the notification email failed to send — check the server logs for details.</div>`
     );
   }
+  if (props.approveSkipped) {
+    notices.push(
+      `<div class="notice-error">Nothing was approved: only a record with an uploaded form that is awaiting review can be approved.</div>`
+    );
+  }
   if (props.bulkApproved !== undefined) {
-    notices.push(`<div class="notice-success">Approved ${props.bulkApproved} record(s).</div>`);
+    const skipped = props.bulkApprovedSkipped
+      ? ` ${props.bulkApprovedSkipped} skipped (no uploaded form awaiting review, or employee inactive).`
+      : "";
+    notices.push(`<div class="${props.bulkApprovedSkipped ? "notice-error" : "notice-success"}">Approved ${props.bulkApproved} record(s).${skipped}</div>`);
   }
   if (props.bulkResent !== undefined) {
     const failedNote = props.bulkResentFailed ? ` (${props.bulkResentFailed} email(s) failed to send — check server logs)` : "";
@@ -343,7 +361,12 @@ ${notices.join("\n")}
       alert('Select at least one record first.');
       return false;
     }
-    return confirm(action.charAt(0).toUpperCase() + action.slice(1) + ' ' + ids.length + ' record(s)?');
+    var extra = action === 'resend'
+      ? '\n\nThis gives each employee a new link (the old one stops working) and clears any uploaded form, approval and review notes, so they must upload again.'
+      : action === 'approve'
+        ? '\n\nOnly records with an uploaded form awaiting review will be approved; others are skipped.'
+        : '';
+    return confirm(action.charAt(0).toUpperCase() + action.slice(1) + ' ' + ids.length + ' record(s)?' + extra);
   }
   function openRejectModal(ids, targetName) {
     var form = document.getElementById('reject-form');

@@ -140,7 +140,9 @@ export function createDashboardRouter(prisma: PrismaClient, emailSender: EmailSe
           statusFilter,
           resendFailed: req.query.resendFailed === "1",
           rejectEmailFailed: req.query.rejectEmailFailed === "1",
+          approveSkipped: req.query.approveSkipped === "1",
           bulkApproved: queryNumber(req.query.bulkApproved),
+          bulkApprovedSkipped: queryNumber(req.query.bulkApprovedSkipped),
           bulkResent: queryNumber(req.query.bulkResent),
           bulkResentFailed: queryNumber(req.query.bulkResentFailed),
           bulkResentSkipped: queryNumber(req.query.bulkResentSkipped),
@@ -227,7 +229,7 @@ export function createDashboardRouter(prisma: PrismaClient, emailSender: EmailSe
         res.redirect(303, backToDashboardHref(req));
         return;
       }
-      const result = await resendLink(prisma, emailSender, req.params.id);
+      const result = await resendLink(prisma, emailSender, req.params.id, blobStorage);
       res.redirect(303, backToDashboardHref(req, result.emailSent ? {} : { resendFailed: "1" }));
     } catch (err) {
       next(err);
@@ -240,8 +242,10 @@ export function createDashboardRouter(prisma: PrismaClient, emailSender: EmailSe
         res.redirect(303, backToDashboardHref(req));
         return;
       }
-      await approveRecord(prisma, req.params.id, req.session.hrUser!.email);
-      res.redirect(303, backToDashboardHref(req));
+      // Nothing to approve (no upload yet, already approved, rejected): leave
+      // the record alone and say so rather than silently "succeeding".
+      const approved = await approveRecord(prisma, req.params.id, req.session.hrUser!.email);
+      res.redirect(303, backToDashboardHref(req, approved ? {} : { approveSkipped: "1" }));
     } catch (err) {
       next(err);
     }
@@ -291,10 +295,18 @@ export function createDashboardRouter(prisma: PrismaClient, emailSender: EmailSe
     try {
       const ids = toIdArray(req.body?.ids);
       const hrEmail = req.session.hrUser!.email;
+      let approved = 0;
       for (const id of ids) {
-        await approveRecord(prisma, id, hrEmail);
+        // Same inactive-employee rule as the single-record route: the
+        // dashboard disables these checkboxes, but a crafted POST must not
+        // get around it.
+        if (!(await isRecordsEmployeeActive(prisma, id))) continue;
+        if (await approveRecord(prisma, id, hrEmail)) approved++;
       }
-      res.redirect(303, backToDashboardHref(req, { bulkApproved: String(ids.length) }));
+      res.redirect(
+        303,
+        backToDashboardHref(req, { bulkApproved: String(approved), bulkApprovedSkipped: String(ids.length - approved) })
+      );
     } catch (err) {
       next(err);
     }
@@ -308,7 +320,7 @@ export function createDashboardRouter(prisma: PrismaClient, emailSender: EmailSe
       for (const id of ids) {
         if (!(await isRecordsEmployeeActive(prisma, id))) continue;
         processed++;
-        const result = await resendLink(prisma, emailSender, id);
+        const result = await resendLink(prisma, emailSender, id, blobStorage);
         if (!result.emailSent) emailFailed++;
       }
       res.redirect(

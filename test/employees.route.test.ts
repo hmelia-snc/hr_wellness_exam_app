@@ -550,3 +550,69 @@ describe("per-cycle employee listings", () => {
     expect(emailSender.sent).toHaveLength(1);
   });
 });
+
+describe("bulk delete with an employee and their spouse selected", () => {
+  it("deletes both without a 500 and reports the real count", async () => {
+    const prisma = createFakePrisma();
+    const employee = await prisma.employee.create({
+      data: { email: "pair@example.com", fullName: "Pair Person", cycleYear: 2026, active: true },
+    });
+    const spouse = await prisma.employee.create({
+      data: { fullName: "Pair Spouse", recordType: "spouse", linkedEmployeeId: employee.id, cycleYear: 2026, active: true },
+    });
+    for (const [id, owner] of [["pr-1", employee], ["pr-2", spouse]] as const) {
+      prisma._state.physicalRecords.push({
+        id,
+        employeeId: owner.id,
+        cycleYear: 2026,
+        tokenHash: `h-${id}`,
+        tokenExpiresAt: new Date(),
+        status: "needs_review",
+        uploadedBlobPath: `uploads/${id}.pdf`,
+        createdAt: new Date(),
+      });
+    }
+    const blobStorage = createFakeBlobStorage();
+    const app = createApp(prisma as any, blobStorage, createFakeEmailSender());
+    const agent = await signedInAgent(app);
+
+    // Employee first, then their spouse: the spouse is already gone by then.
+    const res = await agent
+      .post("/dashboard/employees/bulk-delete")
+      .type("form")
+      .send({ year: "2026", ids: [employee.id, spouse.id] });
+    expect(res.status).toBe(303);
+    expect(res.headers.location).toBe("/dashboard/employees?bulkDeleted=1&year=2026");
+
+    expect(prisma._state.employees).toHaveLength(0);
+    expect(prisma._state.physicalRecords).toHaveLength(0);
+    expect(blobStorage.deleted.sort()).toEqual(["uploads/pr-1.pdf", "uploads/pr-2.pdf"]);
+  });
+
+  it("keeps the files when the database delete fails", async () => {
+    const prisma = createFakePrisma();
+    const employee = await prisma.employee.create({
+      data: { email: "keep@example.com", fullName: "Keep Files", cycleYear: 2026, active: true },
+    });
+    prisma._state.physicalRecords.push({
+      id: "keep-1",
+      employeeId: employee.id,
+      cycleYear: 2026,
+      tokenHash: "h-keep",
+      tokenExpiresAt: new Date(),
+      status: "needs_review",
+      uploadedBlobPath: "uploads/keep.pdf",
+      createdAt: new Date(),
+    });
+    prisma.$transaction = async () => {
+      throw new Error("database unavailable");
+    };
+    const blobStorage = createFakeBlobStorage();
+    const app = createApp(prisma as any, blobStorage, createFakeEmailSender());
+    const agent = await signedInAgent(app);
+
+    const res = await agent.post(`/dashboard/employees/${employee.id}/delete`);
+    expect(res.status).toBe(500);
+    expect(blobStorage.deleted).toHaveLength(0);
+  });
+});

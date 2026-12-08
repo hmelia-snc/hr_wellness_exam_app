@@ -226,13 +226,14 @@ interface ResetRecordResult {
 }
 
 /**
- * Shared by resendLink and getShareableLink's regenerate-on-expiry path:
- * regenerates a fresh token
- * for an existing PhysicalRecord (invalidating the old one) and resets it to
- * a clean `sent` state — nothing uploaded yet, no email sent yet either
- * (callers decide separately whether to email it).
+ * Gives a record a new token and expiry and nothing else — the upload,
+ * status, review and notes are all left exactly as they were. Used when a
+ * link just needs replacing (it expired, or no plain-text copy was kept) so
+ * that HR looking at a link, or rejecting a form, can never destroy what the
+ * employee submitted. Compare resetRecordWithFreshToken, which also wipes
+ * the submission and is only for an explicit "Resend".
  */
-async function resetRecordWithFreshToken(prisma: PrismaClient, physicalRecordId: string): Promise<ResetRecordResult> {
+async function refreshTokenOnly(prisma: PrismaClient, physicalRecordId: string): Promise<ResetRecordResult> {
   const env = getEnv();
   const record = await prisma.physicalRecord.findUnique({ where: { id: physicalRecordId } });
   if (!record) {
@@ -242,6 +243,38 @@ async function resetRecordWithFreshToken(prisma: PrismaClient, physicalRecordId:
   if (!employee) {
     throw new Error(`No employee found with id ${record.employeeId}`);
   }
+
+  const { rawToken, tokenHash } = generateToken();
+  await prisma.physicalRecord.update({
+    where: { id: physicalRecordId },
+    data: { tokenHash, rawToken, tokenExpiresAt: tokenExpiryDate(new Date(), env.TOKEN_EXPIRY_DAYS) },
+  });
+  return { rawToken, cycleYear: record.cycleYear, employee };
+}
+
+/**
+ * Used only by an explicit "Resend": regenerates a fresh token for an
+ * existing PhysicalRecord (invalidating the old one) and resets it to a
+ * clean `sent` state — nothing uploaded yet, no email sent yet either
+ * (callers decide separately whether to email it). Returns the previous
+ * blob path so the caller can delete the now-unreferenced file.
+ */
+async function resetRecordWithFreshToken(
+  prisma: PrismaClient,
+  physicalRecordId: string
+): Promise<ResetRecordResult & { previousBlobPath: string | null }> {
+  const env = getEnv();
+  const record = await prisma.physicalRecord.findUnique({ where: { id: physicalRecordId } });
+  if (!record) {
+    throw new Error(`No physical record found with id ${physicalRecordId}`);
+  }
+  const employee = await prisma.employee.findUnique({ where: { id: record.employeeId } });
+  if (!employee) {
+    throw new Error(`No employee found with id ${record.employeeId}`);
+  }
+
+  // Read before the update below so it is the file being discarded, not the cleared field.
+  const previousBlobPath = record.uploadedBlobPath;
 
   const { rawToken, tokenHash } = generateToken();
   await prisma.physicalRecord.update({
@@ -264,7 +297,7 @@ async function resetRecordWithFreshToken(prisma: PrismaClient, physicalRecordId:
     },
   });
 
-  return { rawToken, cycleYear: record.cycleYear, employee };
+  return { rawToken, cycleYear: record.cycleYear, employee, previousBlobPath };
 }
 
 /**
@@ -272,8 +305,19 @@ async function resetRecordWithFreshToken(prisma: PrismaClient, physicalRecordId:
  * always land in `needs_review` and OCR never approves on its own. Shared by
  * the single-record and bulk "Approve" actions. Works the same for an employee's
  * own record or a spouse's own record — each is just a PhysicalRecord.
+ *
+ * Only a record that has an uploaded file and is awaiting review can be
+ * approved: a `sent` record has nothing to approve (and a bulk "select all"
+ * would otherwise happily mark never-uploaded rows complete), a `rejected`
+ * one must be resubmitted first, and a `completed` one is already done.
+ * Returns whether it approved, so callers can report skipped rows.
  */
-export async function approveRecord(prisma: PrismaClient, physicalRecordId: string, reviewedBy: string): Promise<void> {
+export async function approveRecord(prisma: PrismaClient, physicalRecordId: string, reviewedBy: string): Promise<boolean> {
+  const record = await prisma.physicalRecord.findUnique({ where: { id: physicalRecordId } });
+  if (!record || !record.uploadedBlobPath) return false;
+  // "received" is the legacy pre-Needs-Review name for an uploaded form.
+  if (record.status !== "needs_review" && record.status !== "received") return false;
+
   await prisma.physicalRecord.update({
     where: { id: physicalRecordId },
     data: {
@@ -284,6 +328,7 @@ export async function approveRecord(prisma: PrismaClient, physicalRecordId: stri
       verificationResult: `Manually approved by ${reviewedBy}.`,
     },
   });
+  return true;
 }
 
 export interface ResendLinkResult {
@@ -313,7 +358,11 @@ export interface ResendLinkResult {
 export async function resendLink(
   prisma: PrismaClient,
   emailSender: EmailSender,
-  physicalRecordId: string
+  physicalRecordId: string,
+  // When given, the file the reset record no longer points at is deleted
+  // (best-effort) instead of being left behind in storage with no database
+  // reference.
+  blobStorage?: BlobStorage
 ): Promise<ResendLinkResult> {
   const record = await prisma.physicalRecord.findUnique({ where: { id: physicalRecordId } });
   if (!record) {
@@ -329,7 +378,7 @@ export async function resendLink(
       where: { employeeId_cycleYear: { employeeId: employee.linkedEmployeeId, cycleYear: record.cycleYear } },
     });
     if (primaryRecord) {
-      return resendLink(prisma, emailSender, primaryRecord.id);
+      return resendLink(prisma, emailSender, primaryRecord.id, blobStorage);
     }
   }
 
@@ -338,7 +387,10 @@ export async function resendLink(
   }
 
   const env = getEnv();
-  const { rawToken, cycleYear } = await resetRecordWithFreshToken(prisma, physicalRecordId);
+  const { rawToken, cycleYear, previousBlobPath } = await resetRecordWithFreshToken(prisma, physicalRecordId);
+  if (blobStorage && previousBlobPath) {
+    await deleteBlobQuietly(blobStorage, previousBlobPath, "resendLink");
+  }
   const link = `${env.APP_BASE_URL}/wellness-exam/${rawToken}`;
   try {
     await emailSender.send({ toEmail: employee.email, toName: employee.fullName, link, cycleYear });
@@ -376,7 +428,8 @@ export interface ShareableLinkResult {
  * already emailed keeps working. Only falls back to generating (and thereby
  * invalidating) a fresh token when there's no usable one already: either
  * none stored (a record created before `rawToken` existed), or the stored
- * one has expired.
+ * one has expired. That only replaces the link — the employee's upload and
+ * its status are kept.
  *
  * A spouse's own record has no independent link/email of its own — the
  * spouse always submits (and resubmits) through the linked primary
@@ -415,12 +468,14 @@ export async function getShareableLink(prisma: PrismaClient, physicalRecordId: s
     };
   }
 
-  const reset = await resetRecordWithFreshToken(prisma, physicalRecordId);
+  // No usable token: issue a new one, but keep everything the employee has
+  // submitted — only the link changes.
+  const refreshed = await refreshTokenOnly(prisma, physicalRecordId);
   return {
-    link: `${env.APP_BASE_URL}/wellness-exam/${reset.rawToken}`,
-    employeeName: reset.employee.fullName,
-    employeeEmail: reset.employee.email,
-    cycleYear: reset.cycleYear,
+    link: `${env.APP_BASE_URL}/wellness-exam/${refreshed.rawToken}`,
+    employeeName: refreshed.employee.fullName,
+    employeeEmail: refreshed.employee.email,
+    cycleYear: refreshed.cycleYear,
     regenerated: true,
     submitterRole: "employee",
   };
@@ -484,17 +539,22 @@ export async function rejectRecord(
   }
 }
 
+/** Best-effort blob delete: an orphaned file is low-stakes, so a storage hiccup is logged, not thrown. */
+export async function deleteBlobQuietly(blobStorage: BlobStorage, blobPath: string, context: string): Promise<void> {
+  try {
+    await blobStorage.deleteForm(blobPath);
+  } catch (err) {
+    console.error(`[${context}] failed to delete blob ${blobPath}:`, err instanceof Error ? err.message : err);
+  }
+}
+
 /** Deletes one employee's own records/blobs (not the Employee row itself) — shared by deleteEmployee below. */
 async function purgeRecordsAndBlobs(prisma: PrismaClient, blobStorage: BlobStorage, employeeId: string): Promise<void> {
   const records = await prisma.physicalRecord.findMany({ where: { employeeId } });
 
   for (const record of records) {
     if (!record.uploadedBlobPath) continue;
-    try {
-      await blobStorage.deleteForm(record.uploadedBlobPath);
-    } catch (err) {
-      console.error(`[deleteEmployee] failed to delete blob ${record.uploadedBlobPath}:`, err instanceof Error ? err.message : err);
-    }
+    await deleteBlobQuietly(blobStorage, record.uploadedBlobPath, "deleteEmployee");
   }
 
   await prisma.physicalRecord.deleteMany({ where: { employeeId } });
@@ -504,24 +564,50 @@ async function purgeRecordsAndBlobs(prisma: PrismaClient, blobStorage: BlobStora
  * Full purge: deletes the employee row, its physical_records, and any
  * uploaded blobs. An employee row belongs to a single cycle (each cycle has
  * its own census), so this removes the person from that cycle only — their
- * rows in other cycles are untouched. Blob deletion is best-effort — an
- * orphaned blob is low-stakes, a delete stuck behind a flaky storage call
- * isn't, so failures are logged, not thrown. Irreversible; the caller is
- * responsible for confirming with the user.
+ * rows in other cycles are untouched.
+ *
+ * The database rows go in one transaction, so a failure part-way can't leave
+ * an employee without its records (or the reverse). Blobs are deleted only
+ * after that succeeds, so a database failure never loses a file that is still
+ * referenced; blob deletion itself is best-effort — an orphaned blob is
+ * low-stakes, a delete stuck behind a flaky storage call isn't, so failures
+ * are logged, not thrown. Irreversible; the caller is responsible for
+ * confirming with the user.
  *
  * If this employee has a linked spouse roster row (recordType "spouse"),
  * that gets fully purged too — deleting the "family unit" together rather
  * than leaving an orphaned spouse row pointing at a now-gone employee.
  * Deleting a spouse row directly (not its primary) just purges that one
  * row, unchanged.
+ *
+ * Returns false (and does nothing) when the employee no longer exists —
+ * e.g. a bulk delete that selected both an employee and their spouse, where
+ * deleting the employee already took the spouse with it.
  */
-export async function deleteEmployee(prisma: PrismaClient, blobStorage: BlobStorage, employeeId: string): Promise<void> {
-  const linkedSpouse = await prisma.employee.findFirst({ where: { recordType: "spouse", linkedEmployeeId: employeeId } });
-  if (linkedSpouse) {
-    await purgeRecordsAndBlobs(prisma, blobStorage, linkedSpouse.id);
-    await prisma.employee.delete({ where: { id: linkedSpouse.id } });
-  }
+export async function deleteEmployee(prisma: PrismaClient, blobStorage: BlobStorage, employeeId: string): Promise<boolean> {
+  const employee = await prisma.employee.findUnique({ where: { id: employeeId } });
+  if (!employee) return false;
 
-  await purgeRecordsAndBlobs(prisma, blobStorage, employeeId);
-  await prisma.employee.delete({ where: { id: employeeId } });
+  const linkedSpouse = await prisma.employee.findFirst({ where: { recordType: "spouse", linkedEmployeeId: employeeId } });
+  const rowIds = linkedSpouse ? [linkedSpouse.id, employeeId] : [employeeId];
+
+  const records = await prisma.physicalRecord.findMany({ where: { employeeId: { in: rowIds } } });
+  const blobPaths = records.map((r) => r.uploadedBlobPath).filter((path): path is string => Boolean(path));
+
+  // The spouse's rows first: its employee link points at the primary.
+  await prisma.$transaction([
+    ...(linkedSpouse
+      ? [
+          prisma.physicalRecord.deleteMany({ where: { employeeId: linkedSpouse.id } }),
+          prisma.employee.delete({ where: { id: linkedSpouse.id } }),
+        ]
+      : []),
+    prisma.physicalRecord.deleteMany({ where: { employeeId } }),
+    prisma.employee.delete({ where: { id: employeeId } }),
+  ]);
+
+  for (const blobPath of blobPaths) {
+    await deleteBlobQuietly(blobStorage, blobPath, "deleteEmployee");
+  }
+  return true;
 }
