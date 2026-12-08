@@ -9,7 +9,7 @@ import type { EmailSender } from "../lib/email/types.js";
 import type { FormVerifier } from "../lib/verification/types.js";
 import { verifyPhysicalRecord } from "../services/verifyRecord.js";
 import { recordFileAccess } from "../services/fileAccessLog.js";
-import { ensureSpousePhysicalRecordForCycle } from "../services/employeeActions.js";
+import { ensureSpousePhysicalRecordForCycle, deleteBlobQuietly } from "../services/employeeActions.js";
 import { getEnv } from "../config/env.js";
 import { resolveFormFile } from "../lib/formFiles.js";
 
@@ -191,12 +191,14 @@ export function createPhysicalRouter(
         let spousePhysicalRecordId: string | null = null;
         let spouseAlreadyReceivedAt: Date | null = null;
         let spouseApproved = false;
+        let spousePreviousBlobPath: string | null = null;
         if (linkedSpouse) {
           const ensured = await ensureSpousePhysicalRecordForCycle(prisma, linkedSpouse.id, record.cycleYear);
           spousePhysicalRecordId = ensured.physicalRecordId;
           const existingSpouseRecord = await prisma.physicalRecord.findUnique({ where: { id: ensured.physicalRecordId } });
           spouseAlreadyReceivedAt = existingSpouseRecord?.receivedAt ?? null;
           spouseApproved = existingSpouseRecord?.status === "completed";
+          spousePreviousBlobPath = existingSpouseRecord?.uploadedBlobPath ?? null;
         }
 
         // An approved form can't be replaced through the link (the page
@@ -231,6 +233,7 @@ export function createPhysicalRouter(
           const extension = ALLOWED_MIME_TYPES[formFile.mimetype] ?? "";
           const blobPath = `uploads/${record.cycleYear}/${record.id}/${Date.now()}-${randomUUID()}${extension}`;
           const uploadedFileUrl = await blobStorage.uploadForm(formFile.buffer, blobPath, formFile.mimetype);
+          const previousBlobPath = record.uploadedBlobPath;
 
           await prisma.physicalRecord.update({
             where: { id: record.id },
@@ -243,8 +246,14 @@ export function createPhysicalRouter(
               // A resubmission after a rejection clears the old reason —
               // it's no longer accurate once a new file is in for review.
               rejectionReason: null,
+              // Same for the automatic-check note: it described the previous
+              // file, so it must not sit next to the new one if the new
+              // check is slow or fails.
+              verificationResult: null,
             },
           });
+          // The replaced file is no longer referenced by anything.
+          if (previousBlobPath) await deleteBlobQuietly(blobStorage, previousBlobPath, "upload");
 
           console.log(`[upload] physicalRecord=${record.id} received, blob=${blobPath}`);
 
@@ -302,8 +311,10 @@ export function createPhysicalRouter(
               status: "needs_review",
               receivedAt: new Date(),
               rejectionReason: null,
+              verificationResult: null,
             },
           });
+          if (spousePreviousBlobPath) await deleteBlobQuietly(blobStorage, spousePreviousBlobPath, "upload");
 
           console.log(`[upload] physicalRecord=${spousePhysicalRecordId} (linked spouse) received, blob=${blobPath}`);
 

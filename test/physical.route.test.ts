@@ -377,6 +377,33 @@ describe("POST /wellness-exam/:token/upload", () => {
   });
 });
 
+describe("POST /wellness-exam/:token/upload replacing an earlier file", () => {
+  it("clears the previous automatic-check note and deletes the replaced file", async () => {
+    const prisma = createFakePrisma();
+    const { rawToken, record } = await seedRecord(prisma, {
+      status: "rejected",
+      receivedAt: new Date(),
+      uploadedBlobPath: "uploads/2026/rec-1/old.pdf",
+      uploadedContentType: "application/pdf",
+      verificationResult: "Looks signed and dated.",
+      rejectionReason: "Wrong form",
+    });
+    const blobStorage = createFakeBlobStorage();
+    const app = createApp(prisma as any, blobStorage, createFakeEmailSender());
+
+    const res = await request(app)
+      .post(`/wellness-exam/${rawToken}/upload`)
+      .attach("form", Buffer.from("%PDF-1.4 new"), { filename: "new.pdf", contentType: "application/pdf" });
+    expect(res.status).toBe(303);
+
+    const updated = prisma._state.physicalRecords.find((r: any) => r.id === record.id);
+    expect(updated.status).toBe("needs_review");
+    expect(updated.verificationResult).toBeNull();
+    expect(updated.uploadedBlobPath).not.toBe("uploads/2026/rec-1/old.pdf");
+    expect(blobStorage.deleted).toEqual(["uploads/2026/rec-1/old.pdf"]);
+  });
+});
+
 describe("POST /wellness-exam/:token/upload with no spouse on file", () => {
   it("does not show the spouse file input", async () => {
     const prisma = createFakePrisma();

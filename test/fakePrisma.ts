@@ -153,7 +153,7 @@ export function createFakePrisma() {
         Object.assign(record, data);
         return record;
       },
-      async findMany({ where = {}, include, orderBy, select, distinct }: any = {}) {
+      async findMany({ where = {}, include, orderBy, select, distinct, take }: any = {}) {
         let results = physicalRecords.filter((r) => {
           if (where.cycleYear !== undefined && r.cycleYear !== where.cycleYear) return false;
           if (where.status !== undefined && r.status !== where.status) return false;
@@ -161,13 +161,19 @@ export function createFakePrisma() {
             const allowed = where.employeeId?.in ?? [where.employeeId];
             if (!allowed.includes(r.employeeId)) return false;
           }
+          if (where.verificationResult === null && r.verificationResult != null) return false;
+          if (where.uploadedBlobPath?.not === null && r.uploadedBlobPath == null) return false;
+          if (where.receivedAt?.lt && !(r.receivedAt && r.receivedAt < where.receivedAt.lt)) return false;
           return true;
         });
         if (orderBy?.createdAt === "asc") {
           results = [...results].sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime());
         } else if (orderBy?.createdAt === "desc") {
           results = [...results].sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime());
+        } else if (orderBy?.receivedAt === "asc") {
+          results = [...results].sort((a, b) => a.receivedAt.getTime() - b.receivedAt.getTime());
         }
+        if (typeof take === "number") results = results.slice(0, take);
         if (Array.isArray(distinct)) {
           const seen = new Set<unknown>();
           results = results.filter((r) => {

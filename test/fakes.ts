@@ -28,6 +28,8 @@ export function createFakeBlobStorage(): BlobStorage & {
 
 export interface FakeFormVerifierOptions {
   result?: VerificationResult;
+  // Make every verify() call fail, like an unreachable OCR service.
+  throws?: Error;
 }
 
 export function createFakeFormVerifier(
@@ -39,6 +41,7 @@ export function createFakeFormVerifier(
     calls,
     async verify(buffer, contentType, cycleYear) {
       calls.push({ buffer, contentType, cycleYear });
+      if (options.throws) throw options.throws;
       return result;
     },
   };
