@@ -20,6 +20,9 @@ jobs:
 
       - run: npm ci
       - run: npm run build
+      # Type-checks src AND test (the build config only covers src), so a
+      # signature change can't leave a stale test behind unnoticed.
+      - run: npx tsc --noEmit
       - run: npm test
 
       - name: Deploy to Azure App Service

@@ -3,3 +3,6 @@ dist/
 .env
 *.log
 .DS_Store
+
+# Company files used for manual testing — never commit (see company data rule).
+Test Forms/
