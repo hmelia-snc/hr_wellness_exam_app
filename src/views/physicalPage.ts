@@ -1,7 +1,8 @@
 import { escapeHtml } from "../lib/html.js";
 import { renderLayout } from "./layout.js";
+import type { PhysicalRecordStatus } from "../lib/status.js";
 
-export type PhysicalPageStatus = "sent" | "received" | "needs_review" | "rejected" | "completed";
+export type PhysicalPageStatus = PhysicalRecordStatus;
 export type BlockedPageKind = "not_found" | "expired" | "completed" | "too_many";
 
 export interface UploadedFileInfo {

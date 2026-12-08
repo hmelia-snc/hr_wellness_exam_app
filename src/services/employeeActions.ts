@@ -3,6 +3,7 @@ import { generateToken, tokenExpiryDate } from "../lib/token.js";
 import type { EmailSender } from "../lib/email/types.js";
 import type { BlobStorage } from "../lib/blobStorage.js";
 import { getEnv } from "../config/env.js";
+import { isApprovableStatus } from "../lib/status.js";
 
 export interface UpsertEmployeeInput {
   fullName: string;
@@ -315,8 +316,7 @@ async function resetRecordWithFreshToken(
 export async function approveRecord(prisma: PrismaClient, physicalRecordId: string, reviewedBy: string): Promise<boolean> {
   const record = await prisma.physicalRecord.findUnique({ where: { id: physicalRecordId } });
   if (!record || !record.uploadedBlobPath) return false;
-  // "received" is the legacy pre-Needs-Review name for an uploaded form.
-  if (record.status !== "needs_review" && record.status !== "received") return false;
+  if (!isApprovableStatus(record.status)) return false;
 
   await prisma.physicalRecord.update({
     where: { id: physicalRecordId },

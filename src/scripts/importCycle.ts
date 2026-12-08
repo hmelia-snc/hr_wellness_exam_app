@@ -40,11 +40,19 @@ async function main() {
   console.log(`  New records created:      ${result.recordsCreated}`);
   console.log(`  Skipped (already exist):  ${result.recordsSkippedExisting}`);
   console.log(`  Emails sent:              ${result.emailsSent}`);
+  console.log(`  Spouses linked:           ${result.spousesLinked}`);
 
   if (result.rowErrors.length > 0) {
     console.log(`\nRow errors (${result.rowErrors.length}):`);
     for (const rowError of result.rowErrors) {
       console.log(`  line ${rowError.line}: ${rowError.message}`);
+    }
+  }
+
+  if (result.spouseLinkErrors.length > 0) {
+    console.log(`\nSpouse rows NOT linked (${result.spouseLinkErrors.length}):`);
+    for (const failure of result.spouseLinkErrors) {
+      console.log(`  ${failure.message}`);
     }
   }
 

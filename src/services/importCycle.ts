@@ -17,7 +17,7 @@ export interface ImportCycleResult {
   emailsSent: number;
   emailFailures: { email: string; error: string }[];
   spousesLinked: number;
-  spouseLinkErrors: { line: number; message: string }[];
+  spouseLinkErrors: { message: string }[];
 }
 
 /**
@@ -73,17 +73,15 @@ export async function importCycle(
   }
 
   let spousesLinked = 0;
-  const spouseLinkErrors: { line: number; message: string }[] = [];
-  // Line numbers for these errors aren't tracked per-row past parsing, so
-  // report them by the spouse's own name instead — still enough for HR to
-  // find and fix the offending row.
+  const spouseLinkErrors: { message: string }[] = [];
+  // Row numbers aren't tracked past parsing, so these are reported by the
+  // spouse's own name — still enough for HR to find and fix the row.
   for (const row of spouseRows) {
     const linkedEmployee = await prisma.employee.findFirst({
       where: { employeeIdExternal: row.employeeIdExternal, recordType: "employee", cycleYear: options.cycleYear },
     });
     if (!linkedEmployee) {
       spouseLinkErrors.push({
-        line: 0,
         message: `${row.fullName}: no employee found with employee_id_external "${row.employeeIdExternal}"`,
       });
       continue;

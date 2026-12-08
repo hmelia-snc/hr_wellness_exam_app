@@ -1,3 +1,4 @@
+import { isApprovableStatus } from "../lib/status.js";
 import { renderLayout, BRAND } from "./layout.js";
 import { escapeHtml } from "../lib/html.js";
 import type { HrUser } from "../lib/auth.js";
@@ -228,7 +229,7 @@ export function renderDashboardPage(props: DashboardPageProps): string {
             : `<span class="inactive-note">Employee inactive</span>`
         }
         ${
-          r.employeeActive && r.status === "needs_review"
+          r.employeeActive && isApprovableStatus(r.status)
             ? `<button type="submit" formaction="/dashboard/records/${encodeURIComponent(r.id)}/approve?${qs}" formmethod="post" class="small-button">Approve</button>`
             : ""
         }
