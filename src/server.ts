@@ -13,7 +13,7 @@ import type { EmailSender } from "./lib/email/types.js";
 import type { FormVerifier } from "./lib/verification/types.js";
 import { getEnv } from "./config/env.js";
 import { renderHomePage } from "./views/homePage.js";
-import { renderUploadErrorPage } from "./views/physicalPage.js";
+import { renderBlockedPage, renderUploadErrorPage } from "./views/physicalPage.js";
 
 export function createApp(
   prisma: PrismaClient,
@@ -35,6 +35,19 @@ export function createApp(
 
   app.use("/branding", express.static(path.resolve(process.cwd(), "assets/branding")));
 
+  // Everything below is a signed-in HR page or a link-token page showing
+  // medical forms: don't let browsers or shared PCs keep copies (including for
+  // the back button), don't let a browser guess a file's type, don't leak the
+  // token-bearing URL in a Referer header, and keep these pages out of
+  // search indexes.
+  app.use((_req: Request, res: Response, next: NextFunction) => {
+    res.setHeader("Cache-Control", "no-store");
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    res.setHeader("Referrer-Policy", "no-referrer");
+    res.setHeader("X-Robots-Tag", "noindex, nofollow");
+    next();
+  });
+
   app.use(
     session({
       secret: env.SESSION_SECRET,
@@ -50,12 +63,20 @@ export function createApp(
   app.use(express.urlencoded({ extended: false }));
 
   // Spec requirement: rate-limit the token-based upload/download endpoints
-  // to blunt token-enumeration attempts.
+  // to blunt token-enumeration attempts. Only failed requests count (an
+  // unknown token is a 404): counting every page view, download and upload
+  // would let a dozen employees on one office IP lock each other out, while
+  // guessing tokens — the thing this exists to stop — only ever produces
+  // failures.
   const physicalLimiter = rateLimit({
     windowMs: 15 * 60 * 1000,
     limit: 60,
+    skipSuccessfulRequests: true,
     standardHeaders: true,
     legacyHeaders: false,
+    handler: (_req: Request, res: Response) => {
+      res.status(429).send(renderBlockedPage("too_many"));
+    },
   });
 
   app.get("/", (_req: Request, res: Response) => {

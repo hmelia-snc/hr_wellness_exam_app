@@ -50,6 +50,15 @@ const envSchema = z
         }
       }
     }
+    // Without it every account in the tenant can open the dashboard, so in
+    // production a missing group must stop the app starting rather than fail open.
+    if (env.AUTH_MODE === "entra" && env.NODE_ENV === "production" && !env.HR_GROUP_OBJECT_ID) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: "HR_GROUP_OBJECT_ID is required when AUTH_MODE=entra in production (otherwise any tenant user can sign in as HR)",
+        path: ["HR_GROUP_OBJECT_ID"],
+      });
+    }
     if (env.VERIFICATION_MODE === "azure") {
       for (const key of ["DOCUMENT_INTELLIGENCE_ENDPOINT", "DOCUMENT_INTELLIGENCE_KEY"] as const) {
         if (!env[key]) {

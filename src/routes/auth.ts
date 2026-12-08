@@ -1,3 +1,4 @@
+import { randomBytes, timingSafeEqual } from "node:crypto";
 import { Router, type Request, type Response, type NextFunction } from "express";
 import { ConfidentialClientApplication } from "@azure/msal-node";
 import { getEnv } from "../config/env.js";
@@ -5,9 +6,18 @@ import { escapeHtml } from "../lib/html.js";
 import { renderLayout } from "../views/layout.js";
 import type { HrUser } from "../lib/auth.js";
 
-function safeReturnTo(value: unknown): string {
+export function safeReturnTo(value: unknown): string {
   // Only allow same-origin relative paths, never an absolute/external URL.
-  return typeof value === "string" && value.startsWith("/") ? value : "/dashboard";
+  // "//host" and "/\host" start with "/" too but browsers read them as
+  // protocol-relative URLs to another site, so they are refused as well.
+  return typeof value === "string" && /^\/(?![/\\])/.test(value) && !/[\r\n]/.test(value) ? value : "/dashboard";
+}
+
+function sameState(expected: string, actual: unknown): boolean {
+  if (typeof actual !== "string") return false;
+  const a = Buffer.from(expected);
+  const b = Buffer.from(actual);
+  return a.length === b.length && timingSafeEqual(a, b);
 }
 
 /**
@@ -63,12 +73,18 @@ authentication. The app refuses to start this way when NODE_ENV=production.</p>
     router.get("/login", async (req: Request, res: Response, next: NextFunction) => {
       try {
         const returnTo = safeReturnTo(req.query.returnTo);
+        // A random value tied to this browser's session: when Microsoft sends
+        // the browser back, the callback only proceeds if it returns the same
+        // value, so a sign-in someone else started can't be completed here.
+        const state = randomBytes(24).toString("hex");
+        req.session.authFlow = { state, returnTo };
         const url = await msalClient.getAuthCodeUrl({
           scopes: ["User.Read"],
           redirectUri: env.ENTRA_REDIRECT_URI!,
-          state: encodeURIComponent(returnTo),
+          state,
         });
-        res.redirect(url);
+        // Make sure the session is stored before the browser leaves.
+        req.session.save((err) => (err ? next(err) : res.redirect(url)));
       } catch (err) {
         next(err);
       }
@@ -79,6 +95,19 @@ authentication. The app refuses to start this way when NODE_ENV=production.</p>
         const code = req.query.code;
         if (typeof code !== "string") {
           res.status(400).send("Missing authorization code.");
+          return;
+        }
+        const flow = req.session.authFlow;
+        delete req.session.authFlow; // one use only
+        if (!flow || !sameState(flow.state, req.query.state)) {
+          res
+            .status(400)
+            .send(
+              renderLayout(
+                "Sign-in could not be verified",
+                `<h1>Sign-in could not be verified</h1><p>Please <a href="/auth/login">try signing in again</a>.</p>`
+              )
+            );
           return;
         }
         const result = await msalClient.acquireTokenByCode({
@@ -98,11 +127,14 @@ authentication. The app refuses to start this way when NODE_ENV=production.</p>
             return;
           }
         }
-        req.session.hrUser = {
+        const hrUser: HrUser = {
           name: (claims.name as string | undefined) ?? (claims.preferred_username as string | undefined) ?? "HR User",
           email: (claims.preferred_username as string | undefined) ?? (claims.email as string | undefined) ?? "",
         };
-        res.redirect(safeReturnTo(typeof req.query.state === "string" ? decodeURIComponent(req.query.state) : undefined));
+        // A fresh session id on sign-in, so an id known before login is useless after it.
+        await new Promise<void>((resolve, reject) => req.session.regenerate((err) => (err ? reject(err) : resolve())));
+        req.session.hrUser = hrUser;
+        res.redirect(safeReturnTo(flow.returnTo));
       } catch (err) {
         next(err);
       }

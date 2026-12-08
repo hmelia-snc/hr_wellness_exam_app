@@ -8,6 +8,9 @@ export interface HrUser {
 declare module "express-session" {
   interface SessionData {
     hrUser?: HrUser;
+    // In-flight Entra sign-in: the random `state` we sent to Microsoft and the
+    // page to return to, checked when Microsoft sends the browser back.
+    authFlow?: { state: string; returnTo: string };
   }
 }
 

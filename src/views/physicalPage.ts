@@ -2,7 +2,7 @@ import { escapeHtml } from "../lib/html.js";
 import { renderLayout } from "./layout.js";
 
 export type PhysicalPageStatus = "sent" | "received" | "needs_review" | "rejected" | "completed";
-export type BlockedPageKind = "not_found" | "expired" | "completed";
+export type BlockedPageKind = "not_found" | "expired" | "completed" | "too_many";
 
 export interface UploadedFileInfo {
   contentType: string;
@@ -251,6 +251,12 @@ function blockedCopy(kind: BlockedPageKind, hrEmail?: string): { title: string; 
         title: "Already completed / Ya completado",
         message:
           "This form has already been completed — thank you!<br>Este formulario ya ha sido completado — ¡gracias!",
+      };
+    case "too_many":
+      return {
+        title: "Please wait a moment / Espere un momento",
+        message:
+          "Too many requests came from this connection. Please wait a few minutes and try again.<br>Demasiadas solicitudes desde esta conexión. Espere unos minutos e intente de nuevo.",
       };
     case "not_found":
       return {
