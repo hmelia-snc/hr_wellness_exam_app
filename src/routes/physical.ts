@@ -3,7 +3,7 @@ import { Router, type Request, type Response, type NextFunction } from "express"
 import multer from "multer";
 import type { PrismaClient, PhysicalRecord, Employee } from "@prisma/client";
 import { validateToken } from "../lib/tokenValidation.js";
-import { renderPhysicalPage, renderBlockedPage, type PhysicalPageStatus } from "../views/physicalPage.js";
+import { renderPhysicalPage, renderBlockedPage, renderUploadErrorPage, type PhysicalPageStatus } from "../views/physicalPage.js";
 import type { BlobStorage } from "../lib/blobStorage.js";
 import type { EmailSender } from "../lib/email/types.js";
 import type { FormVerifier } from "../lib/verification/types.js";
@@ -65,7 +65,7 @@ export function createPhysicalRouter(
         return;
       }
       if (result.kind === "expired") {
-        res.status(410).send(renderBlockedPage("expired"));
+        res.status(410).send(renderBlockedPage("expired", env.MAIL_SENDER_ADDRESS));
         return;
       }
       if (result.kind === "completed") {
@@ -100,20 +100,26 @@ export function createPhysicalRouter(
       });
       let spouseReceived = false;
       let spouseCompleted = false;
+      let spouseRejected = false;
+      let spouseRejectionReason: string | null = null;
       if (linkedSpouse) {
         const spouseRecord = await prisma.physicalRecord.findUnique({
           where: { employeeId_cycleYear: { employeeId: linkedSpouse.id, cycleYear: record.cycleYear } },
         });
         spouseReceived = Boolean(spouseRecord?.receivedAt);
         spouseCompleted = spouseRecord?.status === "completed";
+        spouseRejected = spouseRecord?.status === "rejected";
+        spouseRejectionReason = spouseRecord?.rejectionReason ?? null;
       }
 
       res.send(
-        renderPhysicalPage(req.params.token, status, uploadedFile, {
-          hasLinkedSpouse: Boolean(linkedSpouse),
-          spouseReceived,
-          spouseCompleted,
-        })
+        renderPhysicalPage(
+          req.params.token,
+          status,
+          uploadedFile,
+          { hasLinkedSpouse: Boolean(linkedSpouse), spouseReceived, spouseCompleted, spouseRejected, spouseRejectionReason },
+          { maxUploadMb: env.MAX_UPLOAD_MB, rejectionReason: record.rejectionReason }
+        )
       );
     } catch (err) {
       next(err);
@@ -159,7 +165,9 @@ export function createPhysicalRouter(
         const spouseFile = files.spouseForm?.[0];
 
         if (!formFile && !spouseFile) {
-          res.status(400).send("No file uploaded.");
+          res.status(400).send(
+            renderUploadErrorPage({ en: "No file was chosen. Please choose a file and try again.", es: "No se eligió ningún archivo. Elija un archivo e intente de nuevo." }, `/wellness-exam/${encodeURIComponent(req.params.token)}`)
+          );
           return;
         }
 
@@ -174,7 +182,9 @@ export function createPhysicalRouter(
         });
 
         if (spouseFile && !linkedSpouse) {
-          res.status(400).send("This employee doesn't have a spouse form on file.");
+          res.status(400).send(
+            renderUploadErrorPage({ en: "There is no spouse form to upload on this link.", es: "No hay un formulario de cónyuge para subir en este enlace." }, `/wellness-exam/${encodeURIComponent(req.params.token)}`)
+          );
           return;
         }
 
@@ -193,11 +203,18 @@ export function createPhysicalRouter(
         // hides its upload field too) — HR would need to reject or resend
         // first.
         if (formFile && record.status === "completed") {
-          res.status(400).send("Your form has already been approved.");
+          res.status(400).send(
+            renderUploadErrorPage({ en: "Your form has already been approved.", es: "Su formulario ya fue aprobado." }, `/wellness-exam/${encodeURIComponent(req.params.token)}`)
+          );
           return;
         }
         if (spouseFile && spouseApproved) {
-          res.status(400).send("Your spouse's form has already been approved.");
+          res.status(400).send(
+            renderUploadErrorPage(
+              { en: "Your spouse's form has already been approved.", es: "El formulario de su cónyuge ya fue aprobado." },
+              `/wellness-exam/${encodeURIComponent(req.params.token)}`
+            )
+          );
           return;
         }
 

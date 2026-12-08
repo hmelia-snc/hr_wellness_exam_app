@@ -1,7 +1,7 @@
 import { escapeHtml } from "../lib/html.js";
 import { renderLayout } from "./layout.js";
 
-export type PhysicalPageStatus = "sent" | "received" | "needs_review" | "completed";
+export type PhysicalPageStatus = "sent" | "received" | "needs_review" | "rejected" | "completed";
 export type BlockedPageKind = "not_found" | "expired" | "completed";
 
 export interface UploadedFileInfo {
@@ -14,14 +14,33 @@ const EXTRA_STYLES = `
   .content-preview { flex: 1 1 280px; min-width: 240px; }
   .preview-frame { width: 100%; height: 480px; border: 1px solid #ddd; border-radius: 6px; background: #fff; }
   .preview-image { max-width: 100%; border: 1px solid #ddd; border-radius: 6px; }
+  .hint { color: #666; font-size: 0.9rem; margin: 0.25rem 0 0.75rem; }
   @media (prefers-color-scheme: dark) {
+    .hint { color: #aaa; }
     .preview-frame { border-color: #3a3836; }
     .preview-image { border-color: #3a3836; }
   }
 `;
 
-function statusNotice(status: PhysicalPageStatus): string {
+/** What the page needs beyond the record's own status. */
+export interface PhysicalPageOptions {
+  // Matches the server's upload limit, so the page can say it and check it
+  // before a slow phone upload starts.
+  maxUploadMb: number;
+  // HR's reason, shown when the employee's form was rejected.
+  rejectionReason?: string | null;
+}
+
+function rejectionNotice(reason: string | null | undefined): string {
+  const reasonEn = reason ? ` Reason: ${escapeHtml(reason)}` : "";
+  const reasonEs = reason ? ` Motivo: ${escapeHtml(reason)}` : "";
+  return `<p class="notice-error" role="alert">HR could not accept your form.${reasonEn} Please upload a corrected form below.<br>Recursos Humanos no pudo aceptar su formulario.${reasonEs} Suba un formulario corregido a continuación.</p>`;
+}
+
+function statusNotice(status: PhysicalPageStatus, rejectionReason?: string | null): string {
   switch (status) {
+    case "rejected":
+      return rejectionNotice(rejectionReason);
     case "sent":
       return "";
     case "received":
@@ -49,9 +68,18 @@ export interface SpouseFormInfo {
   hasLinkedSpouse: boolean;
   spouseReceived: boolean;
   spouseCompleted?: boolean;
+  // Set when HR rejected the spouse's form (the reason otherwise only went by email).
+  spouseRejected?: boolean;
+  spouseRejectionReason?: string | null;
 }
 
-function spouseStatusLine(spouseReceived: boolean, spouseCompleted: boolean): string {
+function spouseStatusLine(info: SpouseFormInfo, spouseCompleted: boolean): string {
+  const spouseReceived = info.spouseReceived;
+  if (info.spouseRejected) {
+    const reasonEn = info.spouseRejectionReason ? ` Reason: ${escapeHtml(info.spouseRejectionReason)}` : "";
+    const reasonEs = info.spouseRejectionReason ? ` Motivo: ${escapeHtml(info.spouseRejectionReason)}` : "";
+    return `<p class="notice-error" role="alert">Spouse form: HR could not accept it.${reasonEn} Please upload a corrected form.<br>Formulario del cónyuge: Recursos Humanos no pudo aceptarlo.${reasonEs} Suba un formulario corregido.</p>`;
+  }
   if (spouseCompleted) {
     return `<p class="notice-success">Spouse form: approved — thank you!<br>Formulario del cónyuge: aprobado — ¡gracias!</p>`;
   }
@@ -64,7 +92,8 @@ export function renderPhysicalPage(
   token: string,
   status: PhysicalPageStatus,
   uploadedFile: UploadedFileInfo | null = null,
-  spouseForm: SpouseFormInfo | null = null
+  spouseForm: SpouseFormInfo | null = null,
+  options: PhysicalPageOptions = { maxUploadMb: 20 }
 ): string {
   const safeToken = encodeURIComponent(token);
   const hasLinkedSpouse = spouseForm?.hasLinkedSpouse ?? false;
@@ -90,13 +119,13 @@ export function renderPhysicalPage(
           : `<label for="spouseForm">Spouse's completed form / Formulario completado del cónyuge</label>
     <input type="file" id="spouseForm" name="spouseForm" accept=".pdf,.jpg,.jpeg,.png"${employeeCompleted ? " required" : ""} />`
       }
-    ${spouseStatusLine(spouseForm!.spouseReceived, spouseCompleted)}`
+    ${spouseStatusLine(spouseForm!, spouseCompleted)}`
     : "";
 
   const mainColumn = `
 <div class="content-main">
 <h1>Wellness Exam Verification / Verificación del Examen de Bienestar</h1>
-${statusNotice(status)}
+${statusNotice(status, options.rejectionReason)}
 <section>
   <h2>1. Download the blank form / Descargue el formulario en blanco</h2>
   <div class="downloads">
@@ -106,13 +135,16 @@ ${statusNotice(status)}
 </section>
 <section>
   <h2>2. Upload your completed form / Suba su formulario completado</h2>
-  <form action="/wellness-exam/${safeToken}/upload" method="post" enctype="multipart/form-data">
+  <p class="hint">PDF, JPG or PNG, up to ${options.maxUploadMb} MB. / PDF, JPG o PNG, hasta ${options.maxUploadMb} MB.</p>
+  <p id="upload-error" class="notice-error" role="alert" hidden></p>
+  <form id="upload-form" action="/wellness-exam/${safeToken}/upload" method="post" enctype="multipart/form-data">
     ${employeeFileField}
     ${spouseFileField}
-    <div><button type="submit" style="margin-top: 1rem;">Upload / Subir</button></div>
+    <div><button type="submit" id="upload-button" style="margin-top: 1rem;">Upload / Subir</button></div>
   </form>
 </section>
-</div>`;
+</div>
+${uploadScript(options.maxUploadMb)}`;
 
   const body = `<div class="content-columns">${mainColumn}${
     uploadedFile ? renderPreviewColumn(safeToken, uploadedFile.contentType) : ""
@@ -124,19 +156,96 @@ ${statusNotice(status)}
   });
 }
 
-export function renderBlockedPage(kind: BlockedPageKind): string {
-  const copy = blockedCopy(kind);
+/**
+ * Checks the choice client-side before a (possibly slow, phone) upload starts
+ * and stops a double tap from sending the form twice. Server-side checks
+ * stay the real gate — this only saves a wasted upload and a bare error page.
+ */
+function uploadScript(maxUploadMb: number): string {
+  return `<script>
+(function () {
+  var form = document.getElementById('upload-form');
+  var button = document.getElementById('upload-button');
+  var errorBox = document.getElementById('upload-error');
+  var maxBytes = ${Number(maxUploadMb)} * 1024 * 1024;
+  var okTypes = ['application/pdf', 'image/jpeg', 'image/png'];
+  var label = button.textContent;
+  function fail(en, es) {
+    errorBox.innerHTML = '';
+    errorBox.appendChild(document.createTextNode(en));
+    errorBox.appendChild(document.createElement('br'));
+    errorBox.appendChild(document.createTextNode(es));
+    errorBox.hidden = false;
+    errorBox.scrollIntoView({ block: 'center' });
+  }
+  form.addEventListener('submit', function (event) {
+    errorBox.hidden = true;
+    var inputs = form.querySelectorAll('input[type=file]');
+    var any = false;
+    for (var i = 0; i < inputs.length; i++) {
+      var file = inputs[i].files && inputs[i].files[0];
+      if (!file) continue;
+      any = true;
+      if (file.size > maxBytes) {
+        event.preventDefault();
+        fail('That file is larger than ${Number(maxUploadMb)} MB. Please choose a smaller file.', 'Ese archivo supera ${Number(maxUploadMb)} MB. Elija un archivo más pequeño.');
+        return;
+      }
+      if (file.type && okTypes.indexOf(file.type) === -1) {
+        event.preventDefault();
+        fail('Please choose a PDF, JPG or PNG file.', 'Elija un archivo PDF, JPG o PNG.');
+        return;
+      }
+    }
+    if (!any) {
+      event.preventDefault();
+      fail('Please choose a file to upload.', 'Elija un archivo para subir.');
+      return;
+    }
+    button.disabled = true;
+    button.textContent = 'Uploading… / Subiendo…';
+  });
+  // Coming back with the browser's back button can restore the disabled button.
+  window.addEventListener('pageshow', function () {
+    button.disabled = false;
+    button.textContent = label;
+  });
+})();
+</script>`;
+}
+
+/**
+ * Bilingual page for a refused upload (too big, wrong type, nothing chosen),
+ * with a way back to the upload page.
+ */
+export function renderUploadErrorPage(message: { en: string; es: string }, backHref?: string): string {
+  const back = backHref
+    ? `<p><a class="button" href="${escapeHtml(backHref)}">Go back / Volver</a></p>`
+    : "";
+  return renderLayout(
+    "Upload problem / Problema al subir",
+    `<h1>Upload problem / Problema al subir</h1>
+<p class="notice-error" role="alert">${escapeHtml(message.en)}<br>${escapeHtml(message.es)}</p>
+${back}`
+  );
+}
+
+export function renderBlockedPage(kind: BlockedPageKind, hrEmail?: string): string {
+  const copy = blockedCopy(kind, hrEmail);
   return renderLayout(copy.title, `<h1>${escapeHtml(copy.title)}</h1><p>${copy.message}</p>`);
 }
 
-function blockedCopy(kind: BlockedPageKind): { title: string; message: string } {
+function blockedCopy(kind: BlockedPageKind, hrEmail?: string): { title: string; message: string } {
   switch (kind) {
-    case "expired":
+    case "expired": {
+      const contact = hrEmail
+        ? `<br><a href="mailto:${escapeHtml(hrEmail)}">${escapeHtml(hrEmail)}</a>`
+        : "";
       return {
         title: "Link expired / Enlace vencido",
-        message:
-          "This link has expired. Please contact HR for a new one.<br>Este enlace ha vencido. Comuníquese con Recursos Humanos para obtener uno nuevo.",
+        message: `This link has expired. Please contact HR for a new one.<br>Este enlace ha vencido. Comuníquese con Recursos Humanos para obtener uno nuevo.${contact}`,
       };
+    }
     case "completed":
       return {
         title: "Already completed / Ya completado",

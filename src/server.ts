@@ -13,6 +13,7 @@ import type { EmailSender } from "./lib/email/types.js";
 import type { FormVerifier } from "./lib/verification/types.js";
 import { getEnv } from "./config/env.js";
 import { renderHomePage } from "./views/homePage.js";
+import { renderUploadErrorPage } from "./views/physicalPage.js";
 
 export function createApp(
   prisma: PrismaClient,
@@ -66,13 +67,31 @@ export function createApp(
   app.use("/dashboard", createDashboardRouter(prisma, emailSender, blobStorage));
   app.use("/dashboard/employees", createEmployeesRouter(prisma, emailSender, blobStorage));
 
-  app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+  app.use((err: unknown, req: Request, res: Response, _next: NextFunction) => {
+    // Upload problems rejected by multer (size/type) happen before the route
+    // handler runs, so they land here; show the employee a readable page with
+    // a way back to their upload page instead of bare text.
+    const uploadPath = /^\/wellness-exam\/([^/?#]+)\/upload/.exec(req.originalUrl);
+    const backHref = uploadPath ? `/wellness-exam/${uploadPath[1]}` : undefined;
     if (err instanceof MulterError && err.code === "LIMIT_FILE_SIZE") {
-      res.status(413).send("File too large.");
+      res.status(413).send(
+        renderUploadErrorPage(
+          {
+            en: `That file is larger than ${env.MAX_UPLOAD_MB} MB. Please choose a smaller file.`,
+            es: `Ese archivo supera ${env.MAX_UPLOAD_MB} MB. Elija un archivo más pequeño.`,
+          },
+          backHref
+        )
+      );
       return;
     }
     if (err instanceof Error && err.message.startsWith("Unsupported file type")) {
-      res.status(400).send(err.message);
+      res.status(400).send(
+        renderUploadErrorPage(
+          { en: "Please upload a PDF, JPG, or PNG file.", es: "Suba un archivo PDF, JPG o PNG." },
+          backHref
+        )
+      );
       return;
     }
     console.error(err);

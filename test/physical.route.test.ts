@@ -98,6 +98,101 @@ describe("GET /wellness-exam/:token", () => {
   });
 });
 
+describe("employee page after a rejection, and upload problems", () => {
+  it("shows the rejection reason (in both languages) instead of printing 'undefined'", async () => {
+    const prisma = createFakePrisma();
+    const { rawToken } = await seedRecord(prisma, { status: "rejected", rejectionReason: "Signature is missing" });
+    const app = createApp(prisma as any, createFakeBlobStorage(), createFakeEmailSender());
+
+    const res = await request(app).get(`/wellness-exam/${rawToken}`);
+    expect(res.status).toBe(200);
+    expect(res.text).not.toContain("undefined");
+    expect(res.text).toContain("HR could not accept your form.");
+    expect(res.text).toContain("Reason: Signature is missing");
+    expect(res.text).toContain("Motivo: Signature is missing");
+    expect(res.text).toContain('type="file"');
+  });
+
+  it("escapes the rejection reason", async () => {
+    const prisma = createFakePrisma();
+    const { rawToken } = await seedRecord(prisma, { status: "rejected", rejectionReason: "<script>alert(1)</script>" });
+    const app = createApp(prisma as any, createFakeBlobStorage(), createFakeEmailSender());
+
+    const res = await request(app).get(`/wellness-exam/${rawToken}`);
+    expect(res.text).not.toContain("<script>alert(1)</script>");
+    expect(res.text).toContain("&lt;script&gt;alert(1)&lt;/script&gt;");
+  });
+
+  it("shows a rejected spouse form's reason on the employee's page", async () => {
+    const prisma = createFakePrisma();
+    const { rawToken, employee } = await seedRecord(prisma);
+    const spouse = await prisma.employee.create({
+      data: { fullName: "Spouse", recordType: "spouse", linkedEmployeeId: employee.id, cycleYear: 2026, active: true },
+    });
+    prisma._state.physicalRecords.push({
+      id: "spouse-rec",
+      employeeId: spouse.id,
+      cycleYear: 2026,
+      tokenHash: "spouse-hash",
+      tokenExpiresAt: daysFromNow(10),
+      status: "rejected",
+      rejectionReason: "Wrong year",
+    });
+    const app = createApp(prisma as any, createFakeBlobStorage(), createFakeEmailSender());
+
+    const res = await request(app).get(`/wellness-exam/${rawToken}`);
+    expect(res.text).toContain("Spouse form: HR could not accept it.");
+    expect(res.text).toContain("Reason: Wrong year");
+  });
+
+  it("says the size limit on the page and blocks double-submit client-side", async () => {
+    const prisma = createFakePrisma();
+    const { rawToken } = await seedRecord(prisma);
+    const app = createApp(prisma as any, createFakeBlobStorage(), createFakeEmailSender());
+
+    const res = await request(app).get(`/wellness-exam/${rawToken}`);
+    expect(res.text).toMatch(/up to 20 MB/);
+    expect(res.text).toContain('id="upload-form"');
+    expect(res.text).toContain("button.disabled = true");
+  });
+
+  it("shows a readable bilingual page with a back link when no file was chosen", async () => {
+    const prisma = createFakePrisma();
+    const { rawToken } = await seedRecord(prisma, { status: "needs_review" });
+    const app = createApp(prisma as any, createFakeBlobStorage(), createFakeEmailSender());
+
+    const res = await request(app).post(`/wellness-exam/${rawToken}/upload`);
+    expect(res.status).toBe(400);
+    expect(res.text).toContain("No file was chosen");
+    expect(res.text).toContain("No se eligió ningún archivo");
+    expect(res.text).toContain(`href="/wellness-exam/${rawToken}"`);
+  });
+
+  it("shows the limit and a back link when the file is too large", async () => {
+    const prisma = createFakePrisma();
+    const { rawToken } = await seedRecord(prisma);
+    const app = createApp(prisma as any, createFakeBlobStorage(), createFakeEmailSender());
+
+    const big = Buffer.alloc(21 * 1024 * 1024, 1);
+    const res = await request(app)
+      .post(`/wellness-exam/${rawToken}/upload`)
+      .attach("form", big, { filename: "big.pdf", contentType: "application/pdf" });
+    expect(res.status).toBe(413);
+    expect(res.text).toContain("larger than 20 MB");
+    expect(res.text).toContain(`href="/wellness-exam/${rawToken}"`);
+  });
+
+  it("gives an expired-link visitor an HR address to write to", async () => {
+    const prisma = createFakePrisma();
+    const { rawToken } = await seedRecord(prisma, { tokenExpiresAt: daysFromNow(-1) });
+    const app = createApp(prisma as any, createFakeBlobStorage(), createFakeEmailSender());
+
+    const res = await request(app).get(`/wellness-exam/${rawToken}`);
+    expect(res.status).toBe(410);
+    expect(res.text).toMatch(/href="mailto:[^"]+@[^"]+"/);
+  });
+});
+
 describe("GET /wellness-exam/:token/download", () => {
   it("streams the English PDF by default and with lang=en", async () => {
     const prisma = createFakePrisma();
@@ -191,7 +286,10 @@ describe("POST /wellness-exam/:token/upload", () => {
       .attach("form", Buffer.from("hello"), { filename: "notes.txt", contentType: "text/plain" });
 
     expect(res.status).toBe(400);
-    expect(res.text).toMatch(/unsupported file type/i);
+    // A readable bilingual page with a way back, not bare text.
+    expect(res.text).toMatch(/PDF, JPG, or PNG/);
+    expect(res.text).toMatch(/Suba un archivo PDF/);
+    expect(res.text).toContain(`href="/wellness-exam/${rawToken}"`);
     expect(blobStorage.uploads).toHaveLength(0);
     const untouched = prisma._state.physicalRecords.find((r: any) => r.id === record.id);
     expect(untouched.status).toBe("sent");
