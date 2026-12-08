@@ -4,7 +4,7 @@ import type { PrismaClient } from "@prisma/client";
 import { requireHrAuth } from "../lib/auth.js";
 import type { EmailSender } from "../lib/email/types.js";
 import type { BlobStorage } from "../lib/blobStorage.js";
-import { upsertEmployeeAndSendLink, upsertSpouseRecord, deleteEmployee } from "../services/employeeActions.js";
+import { upsertEmployeeAndSendLink, upsertSpouseRecord, deleteEmployee } from "../services/roster.js";
 import { importCycle } from "../services/importCycle.js";
 import { renderEmployeesPage, type EmployeeRow } from "../views/employeesPage.js";
 import { toIdArray } from "../lib/requestArrays.js";

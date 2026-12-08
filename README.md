@@ -282,12 +282,13 @@ variants also covered in the guidelines document):
   fine for a single dev instance but not for a multi-instance Azure App
   Service deployment — swapping to a shared store (Redis, or Azure Table
   Storage) is a prerequisite for scaling the dashboard past one instance.
-- **`src/services/employeeActions.ts` holds the single-employee logic**
-  (upsert + create-record-if-needed + send email) shared by three call sites:
-  the CLI's CSV import, the dashboard's CSV upload, and the dashboard's
-  single "Add employee" form — one implementation instead of three copies.
-  `resendLink` (same file) generates a fresh token and fully resets a
-  record's uploaded-file/received/completed state back to a clean `sent`.
+- **The HR actions are split by concern in `src/services/`:** `roster.ts`
+  (who is on a cycle: upsert + create-record-if-needed + send email, spouse
+  rows, delete) is shared by the CLI's CSV import, the dashboard's CSV upload
+  and the single "Add" form — one implementation instead of three copies;
+  `links.ts` (send, `resendLink`, show a link to HR — `resendLink` generates a
+  fresh token and fully resets a record's upload/received/completed state back
+  to a clean `sent`); `review.ts` (approve / reject).
 - **Each cycle has its own census.** `Employee.cycleYear` makes an employee
   row (and its spouse row and `PhysicalRecord`) belong to exactly one cycle;
   the same person gets a new row each cycle. "Remove employee" is a soft

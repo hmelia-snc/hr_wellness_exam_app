@@ -9,7 +9,7 @@ import type { EmailSender } from "../lib/email/types.js";
 import type { FormVerifier } from "../lib/verification/types.js";
 import { verifyPhysicalRecord } from "../services/verifyRecord.js";
 import { recordFileAccess } from "../services/fileAccessLog.js";
-import { ensureSpousePhysicalRecordForCycle, deleteBlobQuietly } from "../services/employeeActions.js";
+import { ensureSpousePhysicalRecordForCycle, deleteBlobQuietly } from "../services/roster.js";
 import { getEnv } from "../config/env.js";
 import { resolveFormFile } from "../lib/formFiles.js";
 

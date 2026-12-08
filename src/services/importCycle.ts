@@ -1,7 +1,7 @@
 import type { PrismaClient } from "@prisma/client";
 import { parseEmployeeCsv, type CsvRowError } from "../lib/csv.js";
 import type { EmailSender } from "../lib/email/types.js";
-import { upsertEmployeeAndSendLink, upsertSpouseRecord } from "./employeeActions.js";
+import { upsertEmployeeAndSendLink, upsertSpouseRecord } from "./roster.js";
 
 export interface ImportCycleOptions {
   csvContent: string;
