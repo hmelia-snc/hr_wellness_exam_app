@@ -225,7 +225,7 @@ export function renderEmployeesPage(props: EmployeesPageProps): string {
 <p class="session-line">Signed in as ${escapeHtml(props.hrUser.name)} (${escapeHtml(
     props.hrUser.email
   )}) &middot; <a href="/auth/logout">Sign out</a></p>
-<p class="nav-line"><a href="/dashboard?year=${props.cycleYear}">← Back to status dashboard</a></p>
+<p class="nav-line"><a href="/dashboard?year=${props.cycleYear}">← Back to status dashboard</a> &nbsp;&middot;&nbsp; <a href="/dashboard/audit">Activity log →</a></p>
 <form class="year-select-form" method="get" action="/dashboard/employees">
   <label for="year">Cycle year</label>
   <select id="year" name="year" onchange="this.form.submit()">${yearOptions}</select>

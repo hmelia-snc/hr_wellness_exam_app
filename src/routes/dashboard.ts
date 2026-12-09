@@ -8,6 +8,8 @@ import type { BlobStorage } from "../lib/blobStorage.js";
 import { resendLink, getShareableLink } from "../services/links.js";
 import { rejectRecord, approveRecord } from "../services/review.js";
 import { recordFileAccess } from "../services/fileAccessLog.js";
+import { recordAudit, describeRecord, listAudit, AUDIT_ACTION_LABELS } from "../services/auditLog.js";
+import { renderAuditPage } from "../views/auditPage.js";
 import { buildCsv } from "../lib/csv.js";
 import { toIdArray } from "../lib/requestArrays.js";
 import { defaultCycleYear } from "../lib/formFiles.js";
@@ -101,6 +103,10 @@ async function isRecordsEmployeeActive(prisma: PrismaClient, physicalRecordId: s
   return employee?.active ?? false;
 }
 
+function hrEmailOf(req: Request): string {
+  return req.session.hrUser!.email;
+}
+
 export function createDashboardRouter(prisma: PrismaClient, emailSender: EmailSender, blobStorage: BlobStorage): Router {
   const router = Router();
 
@@ -174,6 +180,22 @@ export function createDashboardRouter(prisma: PrismaClient, emailSender: EmailSe
     }
   });
 
+  router.get("/audit", requireHrAuth, async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const cycleYear = Number(req.query.year) || undefined;
+      const action = typeof req.query.action === "string" && req.query.action in AUDIT_ACTION_LABELS ? req.query.action : undefined;
+      const limit = 300;
+      const [rows, distinctYears] = await Promise.all([
+        listAudit(prisma, { cycleYear, action, limit }),
+        prisma.auditLog.findMany({ select: { cycleYear: true }, distinct: ["cycleYear"] }),
+      ]);
+      const years = [...new Set(distinctYears.map((r) => r.cycleYear).filter((y): y is number => y !== null))].sort((a, b) => b - a);
+      res.send(renderAuditPage({ hrUser: req.session.hrUser!, rows, cycleYear, action, years, limit }));
+    } catch (err) {
+      next(err);
+    }
+  });
+
   router.get("/export", requireHrAuth, async (req: Request, res: Response, next: NextFunction) => {
     try {
       const { cycleYear, statusFilter } = cycleYearAndStatusFilter(req);
@@ -201,6 +223,12 @@ export function createDashboardRouter(prisma: PrismaClient, emailSender: EmailSe
         ])
       );
 
+      await recordAudit(prisma, {
+        actor: hrEmailOf(req),
+        action: "export_csv",
+        cycleYear,
+        detail: `${records.length} row(s)${statusFilter ? `, status ${statusFilter}` : ""}`,
+      });
       res.type("text/csv").attachment(`hr-dashboard-${cycleYear}${statusFilter ? `-${statusFilter}` : ""}.csv`).send(csv);
     } catch (err) {
       next(err);
@@ -231,6 +259,13 @@ export function createDashboardRouter(prisma: PrismaClient, emailSender: EmailSe
         return;
       }
       const result = await resendLink(prisma, emailSender, req.params.id, blobStorage);
+      await recordAudit(prisma, {
+        actor: hrEmailOf(req),
+        action: "resend",
+        targetId: req.params.id,
+        ...(await describeRecord(prisma, req.params.id)),
+        detail: result.emailSent ? null : `email failed: ${result.emailError ?? "unknown"}`,
+      });
       res.redirect(303, backToDashboardHref(req, result.emailSent ? {} : { resendFailed: "1" }));
     } catch (err) {
       next(err);
@@ -246,6 +281,14 @@ export function createDashboardRouter(prisma: PrismaClient, emailSender: EmailSe
       // Nothing to approve (no upload yet, already approved, rejected): leave
       // the record alone and say so rather than silently "succeeding".
       const approved = await approveRecord(prisma, req.params.id, req.session.hrUser!.email);
+      if (approved) {
+        await recordAudit(prisma, {
+          actor: hrEmailOf(req),
+          action: "approve",
+          targetId: req.params.id,
+          ...(await describeRecord(prisma, req.params.id)),
+        });
+      }
       res.redirect(303, backToDashboardHref(req, approved ? {} : { approveSkipped: "1" }));
     } catch (err) {
       next(err);
@@ -264,6 +307,13 @@ export function createDashboardRouter(prisma: PrismaClient, emailSender: EmailSe
         return;
       }
       const result = await rejectRecord(prisma, emailSender, req.params.id, reason, req.session.hrUser!.email);
+      await recordAudit(prisma, {
+        actor: hrEmailOf(req),
+        action: "reject",
+        targetId: req.params.id,
+        ...(await describeRecord(prisma, req.params.id)),
+        detail: `reason: ${reason}${result.emailSent ? "" : " (notification email failed)"}`,
+      });
       res.redirect(303, backToDashboardHref(req, result.emailSent ? {} : { rejectEmailFailed: "1" }));
     } catch (err) {
       next(err);
@@ -277,6 +327,14 @@ export function createDashboardRouter(prisma: PrismaClient, emailSender: EmailSe
         return;
       }
       const result = await getShareableLink(prisma, req.params.id);
+      await recordAudit(prisma, {
+        actor: hrEmailOf(req),
+        action: "get_link",
+        targetId: req.params.id,
+        subject: result.employeeName,
+        cycleYear: result.cycleYear,
+        detail: result.regenerated ? "a new link was issued (the previous one had expired)" : null,
+      });
       res.send(
         renderShareableLinkPage({
           link: result.link,
@@ -302,7 +360,10 @@ export function createDashboardRouter(prisma: PrismaClient, emailSender: EmailSe
         // dashboard disables these checkboxes, but a crafted POST must not
         // get around it.
         if (!(await isRecordsEmployeeActive(prisma, id))) continue;
-        if (await approveRecord(prisma, id, hrEmail)) approved++;
+        if (await approveRecord(prisma, id, hrEmail)) {
+          approved++;
+          await recordAudit(prisma, { actor: hrEmail, action: "approve", targetId: id, ...(await describeRecord(prisma, id)), detail: "bulk" });
+        }
       }
       res.redirect(
         303,
@@ -323,6 +384,13 @@ export function createDashboardRouter(prisma: PrismaClient, emailSender: EmailSe
         processed++;
         const result = await resendLink(prisma, emailSender, id, blobStorage);
         if (!result.emailSent) emailFailed++;
+        await recordAudit(prisma, {
+          actor: hrEmailOf(req),
+          action: "resend",
+          targetId: id,
+          ...(await describeRecord(prisma, id)),
+          detail: result.emailSent ? "bulk" : `bulk; email failed: ${result.emailError ?? "unknown"}`,
+        });
       }
       res.redirect(
         303,
@@ -353,6 +421,13 @@ export function createDashboardRouter(prisma: PrismaClient, emailSender: EmailSe
         processed++;
         const result = await rejectRecord(prisma, emailSender, id, reason, hrEmail);
         if (!result.emailSent) emailFailed++;
+        await recordAudit(prisma, {
+          actor: hrEmail,
+          action: "reject",
+          targetId: id,
+          ...(await describeRecord(prisma, id)),
+          detail: `bulk; reason: ${reason}${result.emailSent ? "" : " (notification email failed)"}`,
+        });
       }
       res.redirect(
         303,

@@ -115,3 +115,22 @@ model FileAccessLog {
 
   @@map("file_access_logs")
 }
+
+// What HR did, and who did it: approve, reject, resend, link views, add,
+// import, export, deactivate, delete. Like FileAccessLog it is deliberately
+// not foreign-keyed to anything: an audit trail must survive the deletion of
+// what it describes, which is exactly when it matters most. `subject` keeps
+// the person's name as it was at the time for the same reason.
+model AuditLog {
+  id        String   @id @default(uuid())
+  actor     String // email of the HR user
+  action    String // see AuditAction in src/services/auditLog.ts
+  subject   String? // the employee/spouse the action was about, by name at that time
+  targetId  String? // the record or employee id (may no longer exist)
+  cycleYear Int?
+  detail    String? // short extra context, e.g. a rejection reason or import counts
+  createdAt DateTime @default(now())
+
+  @@index([createdAt])
+  @@map("audit_logs")
+}

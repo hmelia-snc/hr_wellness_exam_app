@@ -8,6 +8,7 @@ import { upsertEmployeeAndSendLink, upsertSpouseRecord, deleteEmployee } from ".
 import { importCycle } from "../services/importCycle.js";
 import { renderEmployeesPage, type EmployeeRow } from "../views/employeesPage.js";
 import { toIdArray } from "../lib/requestArrays.js";
+import { recordAudit } from "../services/auditLog.js";
 import { defaultCycleYear } from "../lib/formFiles.js";
 
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 5 * 1024 * 1024 } });
@@ -150,6 +151,14 @@ export function createEmployeesRouter(prisma: PrismaClient, emailSender: EmailSe
           employeeIdExternal: employeeIdExternal || undefined,
           linkedEmployeeId,
         });
+        await recordAudit(prisma, {
+          actor: req.session.hrUser!.email,
+          action: "add_spouse",
+          subject: fullName,
+          targetId: linkedEmployeeId,
+          cycleYear,
+          detail: `spouse of ${primary.fullName}`,
+        });
         res.redirect(303, listingUrl(cycleYear, { added: "added" }));
         return;
       }
@@ -163,6 +172,14 @@ export function createEmployeesRouter(prisma: PrismaClient, emailSender: EmailSe
         email,
         employeeIdExternal: employeeIdExternal || undefined,
         cycleYear,
+      });
+      await recordAudit(prisma, {
+        actor: req.session.hrUser!.email,
+        action: "add_employee",
+        subject: fullName,
+        targetId: result.employeeId,
+        cycleYear,
+        detail: !result.recordCreated ? "already had a record this cycle" : result.emailSent ? "link emailed" : "link email failed",
       });
       const added = !result.recordCreated ? "exists" : result.emailSent ? "added" : "added_email_failed";
       res.redirect(303, listingUrl(cycleYear, { added }));
@@ -189,6 +206,14 @@ export function createEmployeesRouter(prisma: PrismaClient, emailSender: EmailSe
         uploadedBy: req.session.hrUser!.email,
       });
 
+      await recordAudit(prisma, {
+        actor: req.session.hrUser!.email,
+        action: "import_csv",
+        cycleYear,
+        detail:
+          `${result.employeesSeen} row(s): ${result.recordsCreated} created, ${result.recordsSkippedExisting} already existed, ` +
+          `${result.emailsSent} emailed, ${result.spousesLinked} spouse(s) linked, ${result.rowErrors.length} row error(s)`,
+      });
       res.send(await renderListing(req, cycleYear, { importResult: result }));
     } catch (err) {
       next(err);
@@ -198,6 +223,13 @@ export function createEmployeesRouter(prisma: PrismaClient, emailSender: EmailSe
   router.post("/:id/deactivate", requireHrAuth, async (req: Request, res: Response, next: NextFunction) => {
     try {
       const employee = await prisma.employee.update({ where: { id: req.params.id }, data: { active: false } });
+      await recordAudit(prisma, {
+        actor: req.session.hrUser!.email,
+        action: "deactivate",
+        subject: employee.fullName,
+        targetId: employee.id,
+        cycleYear: employee.cycleYear,
+      });
       res.redirect(303, listingUrl(employee.cycleYear));
     } catch (err) {
       next(err);
@@ -207,6 +239,13 @@ export function createEmployeesRouter(prisma: PrismaClient, emailSender: EmailSe
   router.post("/:id/reactivate", requireHrAuth, async (req: Request, res: Response, next: NextFunction) => {
     try {
       const employee = await prisma.employee.update({ where: { id: req.params.id }, data: { active: true } });
+      await recordAudit(prisma, {
+        actor: req.session.hrUser!.email,
+        action: "reactivate",
+        subject: employee.fullName,
+        targetId: employee.id,
+        cycleYear: employee.cycleYear,
+      });
       res.redirect(303, listingUrl(employee.cycleYear));
     } catch (err) {
       next(err);
@@ -217,7 +256,18 @@ export function createEmployeesRouter(prisma: PrismaClient, emailSender: EmailSe
     try {
       // Read the cycle first: after the delete the row is gone.
       const employee = await prisma.employee.findUnique({ where: { id: req.params.id } });
-      await deleteEmployee(prisma, blobStorage, req.params.id);
+      const spouse = employee ? await prisma.employee.findFirst({ where: { recordType: "spouse", linkedEmployeeId: employee.id } }) : null;
+      const deleted = await deleteEmployee(prisma, blobStorage, req.params.id);
+      if (deleted && employee) {
+        await recordAudit(prisma, {
+          actor: req.session.hrUser!.email,
+          action: "delete_employee",
+          subject: employee.fullName,
+          targetId: employee.id,
+          cycleYear: employee.cycleYear,
+          detail: spouse ? `also deleted spouse record: ${spouse.fullName}` : null,
+        });
+      }
       res.redirect(303, listingUrl(employee?.cycleYear, { deleted: "1" }));
     } catch (err) {
       next(err);
@@ -234,7 +284,19 @@ export function createEmployeesRouter(prisma: PrismaClient, emailSender: EmailSe
       // deletes both with the employee, so the spouse's own id finds nothing.
       let deleted = 0;
       for (const id of ids) {
-        if (await deleteEmployee(prisma, blobStorage, id)) deleted++;
+        const employee = await prisma.employee.findUnique({ where: { id } });
+        const spouse = employee ? await prisma.employee.findFirst({ where: { recordType: "spouse", linkedEmployeeId: employee.id } }) : null;
+        if (await deleteEmployee(prisma, blobStorage, id)) {
+          deleted++;
+          await recordAudit(prisma, {
+            actor: req.session.hrUser!.email,
+            action: "delete_employee",
+            subject: employee?.fullName ?? null,
+            targetId: id,
+            cycleYear: employee?.cycleYear ?? null,
+            detail: spouse ? `bulk; also deleted spouse record: ${spouse.fullName}` : "bulk",
+          });
+        }
       }
       res.redirect(303, listingUrl(year, { bulkDeleted: String(deleted) }));
     } catch (err) {

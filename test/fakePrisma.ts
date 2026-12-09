@@ -13,6 +13,7 @@ export function createFakePrisma() {
   const physicalRecords: any[] = [];
   const uploadBatches: any[] = [];
   const fileAccessLogs: any[] = [];
+  const auditLogs: any[] = [];
 
   function findEmployee(where: any): any {
     if (where.id !== undefined) return employees.find((e) => e.id === where.id) ?? null;
@@ -222,6 +223,36 @@ export function createFakePrisma() {
         return batch;
       },
     },
+    auditLog: {
+      async create({ data }: any) {
+        const row = { id: randomUUID(), createdAt: new Date(), ...data };
+        auditLogs.push(row);
+        return row;
+      },
+      async findMany({ where = {}, orderBy, take, select, distinct }: any = {}) {
+        let rows = auditLogs.filter((r) => {
+          if (where.cycleYear !== undefined && r.cycleYear !== where.cycleYear) return false;
+          if (where.action !== undefined && r.action !== where.action) return false;
+          return true;
+        });
+        if (orderBy?.createdAt === "desc") rows = [...rows].sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime());
+        if (Array.isArray(distinct)) {
+          const seen = new Set<unknown>();
+          rows = rows.filter((r) => {
+            const key = distinct.map((f: string) => r[f]).join("|");
+            if (seen.has(key)) return false;
+            seen.add(key);
+            return true;
+          });
+        }
+        if (typeof take === "number") rows = rows.slice(0, take);
+        if (select) {
+          const fields = Object.keys(select).filter((k) => select[k]);
+          rows = rows.map((r) => Object.fromEntries(fields.map((f) => [f, r[f]])));
+        }
+        return rows;
+      },
+    },
     fileAccessLog: {
       async create({ data }: any) {
         const log = { id: randomUUID(), viewedAt: new Date(), ...data };
@@ -239,6 +270,7 @@ export function createFakePrisma() {
         physicalRecords,
         uploadBatches,
         fileAccessLogs,
+        auditLogs,
       };
     },
   });
